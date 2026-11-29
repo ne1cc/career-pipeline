@@ -43,6 +43,23 @@ def main(ctx: typer.Context) -> None:
 
 AGENT_LABEL = "com.jobcockpit.sync"
 AGENT_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{AGENT_LABEL}.plist"
+DEFAULT_INBOX_DIR = REPO_ROOT / "data" / "inbox"
+
+
+def _collect_dir_inputs(directory: Path) -> list[Path]:
+    """Collect ingestible CSV and Excel files from a directory, ignoring temp lock files."""
+    if not directory.exists():
+        return []
+    csvs = sorted(
+        p for p in directory.glob("*.csv") if not p.name.startswith("~$")
+    )
+    excels = sorted(
+        p
+        for ext in ("*.xlsx", "*.xls")
+        for p in directory.glob(ext)
+        if not p.name.startswith("~$")
+    )
+    return [*csvs, *excels]
 
 
 def _list_candidate_result_dirs() -> list[tuple[str, int, Path, str]]:
@@ -383,7 +400,17 @@ def _expand_inputs(
     all_uningested: bool = False,
     cumulative: bool = False,
     latest: bool = False,
+    inbox: bool = False,
 ) -> list[Path]:
+    if inbox:
+        DEFAULT_INBOX_DIR.mkdir(parents=True, exist_ok=True)
+        files = _collect_dir_inputs(DEFAULT_INBOX_DIR)
+        if not files:
+            raise typer.BadParameter(
+                f"No Excel (.xlsx/.xls) or CSV files found in inbox folder: {DEFAULT_INBOX_DIR}"
+            )
+        return files
+
     if all_uningested:
         csvs = _collect_all_uningested_inputs()
         if not csvs:
@@ -442,10 +469,10 @@ def _expand_inputs(
         if not p.exists() and re.match(r"^(?:\d{4}[_\-\/])?\d{1,2}[_\-\/]\d{1,2}$", str(p)):
             expanded.extend(_expand_inputs(None, date_str=str(p), cumulative=cumulative))
         elif p.is_dir():
-            csvs = sorted(p.glob("*_jobs.csv"))
-            if not csvs:
-                raise typer.BadParameter(f"No *_jobs.csv found in directory: {p}")
-            expanded.extend(csvs)
+            files = _collect_dir_inputs(p)
+            if not files:
+                raise typer.BadParameter(f"No CSV or Excel files found in directory: {p}")
+            expanded.extend(files)
         else:
             expanded.append(p)
     return expanded
@@ -484,6 +511,9 @@ def _default_results_dir() -> Path:
 
 
 def _find_default_inputs() -> list[Path]:
+    inbox_files = _collect_dir_inputs(DEFAULT_INBOX_DIR)
+    if inbox_files:
+        return inbox_files
     csvs = sorted(_default_results_dir().glob("*_jobs.csv"))
     if csvs:
         return csvs
@@ -531,6 +561,7 @@ def ingest(
     all_uningested: Annotated[bool, typer.Option("--all-uningested", "-u", help="Ingest all uningested results across all date directories")] = False,
     cumulative: Annotated[bool, typer.Option("--cumulative", "-c", help="Ingest up to the selected date cumulatively across all earlier uningested scan results")] = False,
     latest: Annotated[bool, typer.Option("--latest", "-l", help="Force ingesting latest results directory without prompt even in interactive terminal")] = False,
+    inbox: Annotated[bool, typer.Option("--inbox", "-i", help="Ingest all Excel (.xlsx/.xls) and CSV files from the default data/inbox/ drop folder")] = False,
     days: Annotated[Optional[int], typer.Option("--days", help="Bulk ingest CSVs from results directories across the last N days (default for bulk: 5)")] = None,
     date: Annotated[Optional[str], typer.Option("--date", "-d", help="Ingest from specific date directory under results/ (e.g. '10/27', '2026_10_27', '2026-10-27')")] = None,
     sheet: Annotated[Optional[str], typer.Option(help="Specific sheet name for Excel files, or 'all' for all raw sheets (default: 'Action Items' if present)")] = None,
@@ -564,6 +595,7 @@ def ingest(
         all_uningested=all_uningested,
         cumulative=cumulative,
         latest=latest,
+        inbox=inbox,
     )
     if not paths:
         raise typer.BadParameter(f"No CSVs found in {_default_results_dir()} and no Job_Report_*.xlsx found in ~/Downloads; pass paths explicitly.")
@@ -676,8 +708,57 @@ def enrich(
 @app.command()
 def rescore(
     audit: Annotated[bool, typer.Option("--audit", "-a", help="Show breakdown of disqualification reasons")] = False,
+    rescore_all: Annotated[bool, typer.Option("--rescore-all", help="Run shadow-mode JD scorer across all jobs in DuckDB")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Score recent jobs without writing to DuckDB and print an audit table")] = False,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Number of recent jobs to score in --dry-run mode")] = 25,
 ) -> None:
-    """Re-apply scoring_rules.toml to QUEUED jobs (applied/skipped/held are untouched)."""
+    """Re-apply scoring_rules.toml to QUEUED jobs, or run shadow-mode JD scoring."""
+    if dry_run:
+        with db.session() as con:
+            rows = db.dry_run_shadow_score(con, limit=limit)
+        if not rows:
+            console.print("[yellow]No jobs found in jobs_master to score.[/yellow]")
+            return
+        table = Table(
+            title=f"Shadow-Mode JD Scorer Dry Run (top {len(rows)} recent jobs)",
+            show_header=True,
+            header_style="bold cyan",
+        )
+        table.add_column("Title", max_width=36, overflow="ellipsis")
+        table.add_column("Company", max_width=22, overflow="ellipsis")
+        table.add_column("Match Score", justify="right", style="bold green")
+        table.add_column("Seniority Penalty", justify="right", style="yellow")
+        table.add_column("Matched Skills", style="cyan")
+        for r in rows:
+            skills_str = ", ".join(r["matched_skills"]) if r["matched_skills"] else "—"
+            pen_str = str(r["seniority_penalty"]) if r["seniority_penalty"] else "0"
+            table.add_row(r["title"], r["company"], f"{r['match_score']:.1f}", pen_str, skills_str)
+        console.print(table)
+        return
+
+    if rescore_all:
+        with db.session() as con:
+            total_rows = con.execute("SELECT count(*) FROM jobs_master").fetchone()[0]
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TaskProgressColumn(),
+                MofNCompleteColumn(),
+                TimeElapsedColumn(),
+                TimeRemainingColumn(),
+                console=console,
+            ) as progress:
+                task = progress.add_task("[yellow]Running shadow-mode JD scorer across all jobs...", total=total_rows)
+
+                def on_shadow_progress(cur: int, tot: int) -> None:
+                    progress.update(task, completed=cur)
+
+                updated = db.rescore_shadow_all(con, only_unscored=False, progress_callback=on_shadow_progress)
+                progress.update(task, completed=total_rows, description="[green]✔ Shadow-mode rescoring complete")
+        console.print(f"[bold green]✔ Shadow rescore complete:[/bold green] scored [cyan]{updated:,}[/cyan] job(s)")
+        return
+
     with db.session() as con:
         before = db.scoreboard(con)
         queued_before = before.get("queued", 0)
@@ -1318,6 +1399,34 @@ def artifacts_cmd(
 ) -> None:
     """Alias for 'cockpit folder' — open artifacts folder in macOS Finder."""
     folder_cmd(query=query, export_dir=export_dir)
+
+
+@app.command("open")
+def open_cmd(
+    target: Annotated[str, typer.Argument(help="Folder to open: 'inbox' (default), 'results', 'data', 'artifacts', or 'repo'")] = "inbox",
+    path_only: Annotated[bool, typer.Option("--path", "-p", help="Print the folder path instead of opening the file manager")] = False,
+) -> None:
+    """Open the Excel/CSV drop folder (data/inbox/) or another pipeline folder in your file manager."""
+    from cockpit import intel as intel_module
+
+    targets = {
+        "inbox": DEFAULT_INBOX_DIR,
+        "results": REPO_ROOT / "jobspy" / "scraped jobs" / "results",
+        "data": REPO_ROOT / "data",
+        "artifacts": intel_module.resolve_export_dir().expanduser(),
+        "repo": REPO_ROOT,
+    }
+    key = target.lower().strip()
+    if key not in targets:
+        raise typer.BadParameter(f"Unknown folder '{target}'. Choose from: {', '.join(targets)}")
+
+    folder = targets[key]
+    folder.mkdir(parents=True, exist_ok=True)
+    if path_only:
+        typer.echo(str(folder))
+        return
+    macos.open_file(folder)
+    console.print(f"Opened {key} folder: [cyan]{folder}[/cyan]")
 
 
 @app.command("sync-mail")
