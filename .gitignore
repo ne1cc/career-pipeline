@@ -28,6 +28,8 @@ results/
 data/*.duckdb
 data/*.duckdb.wal
 data/title_roles.json
+data/inbox/*
+!data/inbox/.gitkeep
 
 # User layer (personal resumes, profile, evidence bank, and local overrides — never commit)
 config/evidence/

@@ -13,6 +13,7 @@ import duckdb
 
 from cockpit.models import FunnelState
 from cockpit.normalizer import REPO_ROOT, load_rules, normalize_row
+from cockpit.scorer import assign_ab_group, score_job_description
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -155,12 +156,18 @@ CREATE TABLE IF NOT EXISTS ingest_manifest (
     ingested_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 ALTER TABLE jobs_master ADD COLUMN IF NOT EXISTS dismissed BOOLEAN DEFAULT FALSE;
+ALTER TABLE jobs_master ADD COLUMN IF NOT EXISTS match_score DOUBLE;
+ALTER TABLE jobs_master ADD COLUMN IF NOT EXISTS matched_skills VARCHAR;
+ALTER TABLE jobs_master ADD COLUMN IF NOT EXISTS seniority_penalty INTEGER DEFAULT 0;
+ALTER TABLE jobs_master ADD COLUMN IF NOT EXISTS ab_group VARCHAR;
+ALTER TABLE jobs_master ADD COLUMN IF NOT EXISTS ab_outcome VARCHAR;
 """
 
 _INSERT_COLS = (
     "dedup_key, jobspy_id, site, company, company_norm, title, location, is_remote, apply_url, "
     "description, date_posted, priority_score, resume_archetype, resume_path, "
-    "is_internship, mentions_2027, wrong_season, needs_return_to_school, undergrad_only"
+    "is_internship, mentions_2027, wrong_season, needs_return_to_school, undergrad_only, "
+    "match_score, matched_skills, seniority_penalty, ab_group"
 )
 # TIMESTAMPTZ values come back as text so the driver never needs pytz.
 _TS_COLS = ("discovered_at", "applied_at", "last_updated_at", "saved_at", "intel_updated_at", "last_verified_at")
@@ -280,7 +287,13 @@ def upsert_jobspy_frame(
             progress_callback(idx, total)
         if (j := normalize_row(r, rules)) is None:
             continue
-        rows.append(j.model_dump(mode="json"))
+        row_dict = j.model_dump(mode="json")
+        shadow = score_job_description(j.title, j.description)
+        row_dict["match_score"] = shadow.match_score
+        row_dict["matched_skills"] = shadow.matched_skills_json
+        row_dict["seniority_penalty"] = shadow.seniority_penalty
+        row_dict["ab_group"] = assign_ab_group()
+        rows.append(row_dict)
         if r.get("segment"):
             pairs.add((j.dedup_key, r["segment"]))
     if progress_callback:
@@ -309,6 +322,10 @@ def upsert_jobspy_frame(
             "wrong_season": pl.Boolean,
             "needs_return_to_school": pl.Boolean,
             "undergrad_only": pl.Boolean,
+            "match_score": pl.Float64,
+            "matched_skills": pl.String,
+            "seniority_penalty": pl.Int32,
+            "ab_group": pl.String,
         }
         batch = (
             pl.DataFrame(rows, schema=schema)
@@ -325,7 +342,11 @@ def upsert_jobspy_frame(
                 "mentions_2027 = COALESCE(jobs_master.mentions_2027, EXCLUDED.mentions_2027), "
                 "wrong_season = COALESCE(jobs_master.wrong_season, EXCLUDED.wrong_season), "
                 "needs_return_to_school = COALESCE(jobs_master.needs_return_to_school, EXCLUDED.needs_return_to_school), "
-                "undergrad_only = COALESCE(jobs_master.undergrad_only, EXCLUDED.undergrad_only)"
+                "undergrad_only = COALESCE(jobs_master.undergrad_only, EXCLUDED.undergrad_only), "
+                "match_score = COALESCE(jobs_master.match_score, EXCLUDED.match_score), "
+                "matched_skills = COALESCE(jobs_master.matched_skills, EXCLUDED.matched_skills), "
+                "seniority_penalty = COALESCE(jobs_master.seniority_penalty, EXCLUDED.seniority_penalty), "
+                "ab_group = COALESCE(jobs_master.ab_group, EXCLUDED.ab_group)"
             )
         finally:
             con.unregister("incoming")
@@ -904,6 +925,90 @@ def rescore_queued(
         con.unregister("rescored")
     write_tmux_cache(con)
     return (len(scored), audit_counts) if with_audit else len(scored)
+
+
+def rescore_shadow_all(
+    con: duckdb.DuckDBPyConnection,
+    only_unscored: bool = False,
+    progress_callback: Any = None,
+) -> int:
+    """Run deterministic shadow-mode JD scoring across existing jobs_master rows.
+
+    Preserves existing `ab_group` values and assigns a 50/50 `'control'`/`'scored'`
+    split only when `ab_group` is NULL.
+    """
+    import polars as pl
+
+    where = "WHERE match_score IS NULL" if only_unscored else ""
+    rows = con.execute(
+        f"SELECT dedup_key, title, description, ab_group FROM jobs_master {where}"
+    ).fetchall()
+    if not rows:
+        return 0
+
+    total_rows = len(rows)
+    updates: list[tuple[str, float, str, int, str]] = []
+    for idx, (key, title, desc, existing_group) in enumerate(rows):
+        if progress_callback and idx % 250 == 0:
+            progress_callback(idx, total_rows)
+        res = score_job_description(title or "", desc or "")
+        group = existing_group or assign_ab_group()
+        updates.append((key, res.match_score, res.matched_skills_json, res.seniority_penalty, group))
+
+    if progress_callback:
+        progress_callback(total_rows, total_rows)
+
+    batch = pl.DataFrame(
+        updates,
+        schema={
+            "dedup_key": pl.String,
+            "match_score": pl.Float64,
+            "matched_skills": pl.String,
+            "seniority_penalty": pl.Int32,
+            "ab_group": pl.String,
+        },
+        orient="row",
+    )
+    con.register("shadow_rescored", batch.to_arrow())
+    try:
+        con.execute(
+            "UPDATE jobs_master SET "
+            "match_score = s.match_score, "
+            "matched_skills = s.matched_skills, "
+            "seniority_penalty = s.seniority_penalty, "
+            "ab_group = COALESCE(jobs_master.ab_group, s.ab_group) "
+            "FROM shadow_rescored s WHERE jobs_master.dedup_key = s.dedup_key"
+        )
+    finally:
+        con.unregister("shadow_rescored")
+    return len(updates)
+
+
+def dry_run_shadow_score(
+    con: duckdb.DuckDBPyConnection,
+    limit: int = 25,
+) -> list[dict[str, Any]]:
+    """Score `limit` recent jobs in memory without writing to DuckDB, sorted descending."""
+    rows = con.execute(
+        "SELECT dedup_key, title, company, description FROM jobs_master "
+        "ORDER BY discovered_at DESC NULLS LAST LIMIT ?",
+        [limit],
+    ).fetchall()
+    results: list[dict[str, Any]] = []
+    for key, title, company, desc in rows:
+        res = score_job_description(title or "", desc or "")
+        results.append(
+            {
+                "dedup_key": key,
+                "title": title or "",
+                "company": company or "",
+                "match_score": res.match_score,
+                "seniority_penalty": res.seniority_penalty,
+                "matched_skills": res.matched_skills,
+            }
+        )
+    results.sort(key=lambda item: item["match_score"], reverse=True)
+    return results
 
 
 def _positive_keys_sql() -> str:

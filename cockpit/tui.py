@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -75,6 +76,7 @@ COLUMNS: tuple[tuple[str, str, int], ...] = (
     ("site", "Site", 8),
     ("archetype", "Archetype", 14),
     ("status", "Status", 8),
+    ("match", "Match", 6),
 )
 
 
@@ -588,6 +590,17 @@ class JobCockpitApp(App[None]):
                 key=lambda r: (r.get("priority_score") if r.get("priority_score") is not None else 0.0),
                 reverse=self.sort_reverse,
             )
+        elif col == "match":
+            if self.sort_reverse:
+                self.rows.sort(
+                    key=lambda r: (r.get("match_score") is not None, r.get("match_score") or 0.0),
+                    reverse=True,
+                )
+            else:
+                self.rows.sort(
+                    key=lambda r: (r.get("match_score") is None, r.get("match_score") or 0.0),
+                    reverse=False,
+                )
         else:
             field_map = {
                 "company": "company",
@@ -707,10 +720,12 @@ class JobCockpitApp(App[None]):
             if r["dedup_key"] in self.marked:
                 score_str = f"● {score_str}"  # glyph so marks are not colour-only
 
+            match_val = r.get("match_score")
+            match_str = f"{match_val:.0f}" if match_val is not None else "—"
             title = f"{OPENED_MARK} {r['title']}" if opened else r["title"]
             cells = (
                 fit_str, score_str, r["company"], title, r["location"] or "",
-                r["site"] or "", r["resume_archetype"], shown(r["status"]),
+                r["site"] or "", r["resume_archetype"], shown(r["status"]), match_str,
             )
             if r["dedup_key"] in table.skipped_row_keys:
                 cells = tuple(Text(c, style="dim") for c in cells)
@@ -989,6 +1004,27 @@ class JobCockpitApp(App[None]):
 
         notes_line = f"\n[b]Notes:[/b] {escape(r['notes'])}\n" if r.get("notes") else ""
         fit_line = f" · [b]Fit:[/b] {r['fit_score']:.1f}/5.0" if r.get("fit_score") is not None else ""
+        match_line = ""
+        if r.get("match_score") is not None:
+            pen = r.get("seniority_penalty") or 0
+            pen_note = f" (pen {pen})" if pen else ""
+            match_line = f" · [b]Match:[/b] {r['match_score']:.0f}/100{pen_note}"
+        raw_matched_skills = r.get("matched_skills")
+        shadow_skills: list[str] = []
+        if isinstance(raw_matched_skills, str) and raw_matched_skills.strip():
+            try:
+                parsed = json.loads(raw_matched_skills)
+                if isinstance(parsed, list):
+                    shadow_skills = [str(s) for s in parsed]
+            except json.JSONDecodeError:
+                shadow_skills = [raw_matched_skills]
+        elif isinstance(raw_matched_skills, list):
+            shadow_skills = [str(s) for s in raw_matched_skills]
+        shadow_skills_line = (
+            f"[b]Matched Skills:[/b] {escape(', '.join(shadow_skills) or '—')}\n"
+            if r.get("match_score") is not None or shadow_skills
+            else ""
+        )
         posted_str = r.get("date_posted") or "—"
         raw_disc = str(r.get("discovered_at") or "")
         disc_str = raw_disc.split(".")[0].replace("T", " ") if raw_disc else ""
@@ -1017,10 +1053,11 @@ class JobCockpitApp(App[None]):
         )
 
         detail.update(
-            f"[b]{escape(r['title'])}[/b]{disq_badge}{cooldown_badge}\n{escape(r['company'])} — {escape(r['location'] or '')}{fit_line}\n"
+            f"[b]{escape(r['title'])}[/b]{disq_badge}{cooldown_badge}\n{escape(r['company'])} — {escape(r['location'] or '')}{fit_line}{match_line}\n"
             f"{timing_line}{source_line}{yoe_str}{jd_badge}\n"
             f"{notes_line}{timeline}"
             f"[b]Matched:[/b] {escape(', '.join(matched) or '—')}\n"
+            f"{shadow_skills_line}"
             f"[b]URL:[/b] {escape(r['apply_url'])}\n"
             f"[b]Resume:[/b] {escape(macos.posix_path(r['resume_path']))}"
             f"{dossier_line}\n\n"

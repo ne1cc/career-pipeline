@@ -17,13 +17,15 @@ def copy_to_clipboard(text: str) -> None:
     data = text.encode("utf-8")
     try:
         subprocess.run(["/usr/bin/pbcopy"], input=data, check=True)
-    except (FileNotFoundError, OSError):
-        for fallback in (["wl-copy"], ["xclip", "-selection", "clipboard"]):
-            try:
-                subprocess.run(fallback, input=data, check=True)
-                return
-            except (FileNotFoundError, OSError, subprocess.CalledProcessError):
-                continue
+        return
+    except (FileNotFoundError, OSError, subprocess.CalledProcessError):
+        pass
+    for fallback in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+        try:
+            subprocess.run(fallback, input=data, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except (FileNotFoundError, OSError, subprocess.CalledProcessError):
+            continue
 
 
 def copy_resume_path(resume_path: str) -> str:
@@ -37,11 +39,18 @@ def open_url(url: str, background: bool = False) -> None:
     cmd = ["/usr/bin/open", "-g", url] if background else ["/usr/bin/open", url]
     try:
         subprocess.run(cmd, check=True)
+        return
+    except (FileNotFoundError, OSError, subprocess.CalledProcessError):
+        pass
+    try:
+        subprocess.Popen(
+            ["xdg-open", url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
     except (FileNotFoundError, OSError):
-        try:
-            subprocess.run(["xdg-open", url], check=False)
-        except (FileNotFoundError, OSError):
-            pass
+        pass
 
 
 def quicklook(resume_path: str) -> subprocess.Popen[bytes]:
@@ -83,26 +92,34 @@ def open_file(path: str | Path, app: str | None = None) -> None:
             cmd.extend(["-a", app])
         cmd.append(str(path))
         subprocess.run(cmd, check=True)
+        return
+    except (FileNotFoundError, OSError, subprocess.CalledProcessError):
+        pass
+    try:
+        subprocess.Popen(
+            ["xdg-open", str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
     except (FileNotFoundError, OSError):
-        try:
-            subprocess.run(["xdg-open", str(path)], check=False)
-        except (FileNotFoundError, OSError):
-            pass
+        pass
 
 
 def keychain_password(service: str = KEYCHAIN_SERVICE, env_var: str = "GMAIL_APP_PASSWORD") -> str | None:
     """Password from login Keychain, falling back to an environment variable."""
-    try:
-        r = subprocess.run(
-            ["/usr/bin/security", "find-generic-password", "-s", service, "-w"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            return r.stdout.strip()
-    except (FileNotFoundError, OSError):
-        pass
+    if sys.platform == "darwin":
+        try:
+            r = subprocess.run(
+                ["/usr/bin/security", "find-generic-password", "-s", service, "-w"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except (FileNotFoundError, OSError):
+            pass
     return os.getenv(env_var) or None
 
 
