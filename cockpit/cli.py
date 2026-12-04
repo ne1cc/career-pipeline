@@ -1401,6 +1401,54 @@ def artifacts_cmd(
     folder_cmd(query=query, export_dir=export_dir)
 
 
+@app.command("reports")
+def reports_cmd(
+    date: Annotated[Optional[str], typer.Argument(help="Results date (e.g. '12/02', '2026_12_02'); default: latest Job_Report_*.xlsx folder")] = None,
+    open_workbook: Annotated[bool, typer.Option("--open", "-o", help="Open the Job_Report_*.xlsx file directly instead of its folder")] = False,
+) -> None:
+    """Open the folder with the most recent Job_Report_*.xlsx from an ingest/pipeline run.
+
+    Intent: jump straight to pipeline-generated Excel reports without touching the drag-and-drop inbox.
+    Limits: requires at least one results directory or Job_Report_*.xlsx under jobspy/scraped jobs/results.
+    """
+    results_root = REPO_ROOT / "jobspy" / "scraped jobs" / "results"
+
+    if date:
+        target_dir = _resolve_results_date_dir(date)
+        if not target_dir.exists():
+            console.print(f"[red]Results folder not found for '{date}': {target_dir}[/red]")
+            raise typer.Exit(1)
+        reports = sorted(target_dir.glob("Job_Report_*.xlsx"), key=lambda p: p.stat().st_mtime, reverse=True)
+        latest_report = reports[0] if reports else None
+    else:
+        if not results_root.exists():
+            console.print(f"[red]Results root not found: {results_root}[/red]")
+            raise typer.Exit(1)
+        reports = sorted(results_root.rglob("Job_Report_*.xlsx"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if reports:
+            latest_report = reports[0]
+            target_dir = latest_report.parent
+        else:
+            latest_report = None
+            target_dir = _default_results_dir()
+            if not target_dir.exists():
+                target_dir = results_root
+
+    if open_workbook:
+        if latest_report is None:
+            console.print(f"[red]No Job_Report_*.xlsx found in {target_dir}[/red]")
+            raise typer.Exit(1)
+        macos.open_file(latest_report)
+        console.print(f"Opened Excel report: [cyan]{latest_report}[/cyan]")
+        return
+
+    macos.open_file(target_dir)
+    if latest_report:
+        console.print(f"Opened reports folder in Finder: [cyan]{target_dir}[/cyan] (latest: {latest_report.name})")
+    else:
+        console.print(f"Opened results folder in Finder: [cyan]{target_dir}[/cyan]")
+
+
 @app.command("open")
 def open_cmd(
     target: Annotated[str, typer.Argument(help="Folder to open: 'inbox' (default), 'results', 'data', 'artifacts', or 'repo'")] = "inbox",

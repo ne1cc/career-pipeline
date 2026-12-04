@@ -19,6 +19,7 @@ Run directly from any terminal session (configured in `~/.zshrc`):
 | `cjn <query>` | Open matching company's dossier directly in Neovim (e.g. `cjn stripe` or `cjn nintendo`) |
 | `cjf` or `artifacts` | Open the artifacts root (`~/Documents/jobspy-cockpit`) in macOS Finder |
 | `cjf <query>` | Open a specific company's artifacts folder in macOS Finder (e.g. `cjf nintendo`) |
+| `cjr [date]` | Open the folder with the most recent `Job_Report_*.xlsx` from an ingest run (`cjr -o` opens the file) |
 | `cockpit` | Launch Cockpit TUI (or run subcommands below) |
 | `jobspy-pipeline` | Run the complete end-to-end scraper pipeline with Excel build & email delivery |
 | `jobspy-parallel` | Run parallel scraper scripts directly with launch staggering and auto-retry |
@@ -40,6 +41,7 @@ Run these using the `cockpit` alias or `python -m cockpit.cli`:
 | `cockpit dossier --latest` | Open the most recently updated dossier |
 | `cockpit folder` / `cockpit artifacts` | Open `~/Documents/jobspy-cockpit` in macOS Finder |
 | `cockpit folder <query>` | Open specific company's folder in macOS Finder (e.g. `cockpit folder nintendo`) |
+| `cockpit reports [date]` | Open the folder with the most recent `Job_Report_*.xlsx` from an ingest run (`--open` / `-o` opens the workbook) |
 
 ### Pipeline & Ingestion
 | Command | Does |
