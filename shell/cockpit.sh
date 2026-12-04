@@ -43,6 +43,11 @@ cjf() {
     cockpit folder "$@"
 }
 
+# cjr [date] — open the folder with the most recent Job_Report_*.xlsx from an ingest run
+cjr() {
+    cockpit reports "$@"
+}
+
 # cjp [url|query] — generate ATS form prefill mappings and copy to clipboard
 cjp() {
     cockpit prefill "$@" --copy
