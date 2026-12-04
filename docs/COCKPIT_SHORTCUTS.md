@@ -72,8 +72,12 @@ Run these using the `cockpit` alias or `python -m cockpit.cli`:
 ### Move & Filter
 | Key | Does |
 |---|---|
-| `j` / `↓` | Next job |
-| `k` / `↑` | Previous job |
+| `j` / `↓` | Next job (extends selection in Visual mode) |
+| `k` / `↑` | Previous job (extends selection in Visual mode) |
+| `Shift+↓` / `Shift+↑` | Highlight current row and extend selection down / up |
+| `v` | Toggle Visual select mode (`j`/`k`/`↑`/`↓` bulk-select; `v` or `Esc` exits) |
+| `Space` | Toggle mark on current row |
+| `Esc` | Clear all marks and exit Visual select mode |
 | `J` / `K` | Scroll JD preview pane down / up |
 | `d` / `u` | Page JD preview pane half-page down / up |
 | `t` | Toggle the 72h filter (stacks on the current tab) |
@@ -90,14 +94,14 @@ Run these using the `cockpit` alias or `python -m cockpit.cli`:
 ### Dossiers, Artifacts & Application
 | Key | Does |
 |---|---|
-| `b` | Bookmark / save job and generate full AI packaging & dossier |
-| `i` | Open the generated interview dossier in default viewer (`05_interview_dossier.md`) |
+| `b` | Bookmark / save job(s) and generate AI packaging & dossier(s) (supports marked rows) |
+| `i` | Open the generated interview dossier(s) in default viewer (supports marked rows) |
 | `e` | Edit dossier in Neovim / `$EDITOR` (cleanly suspends TUI, restores on `:q`) |
-| `I` | Re-queue and re-run AI intel evaluation |
-| `X` (Shift+x) | Open the job's artifact folder in Finder (contains all 8 MD files & exports PDF/DOCX) |
+| `I` | Re-queue and re-run AI intel evaluation (supports marked rows) |
+| `X` (Shift+x) | Open job artifact folder(s) in Finder (supports marked rows) |
 | `c` | Copy tailored cover letter path to clipboard |
-| `o` or `Enter` | Copy tailored resume path to clipboard **and** open apply URL |
-| `O` (Shift+o) | Same as `o`, but opens in a background browser tab |
+| `o` or `Enter` | Copy tailored resume path to clipboard **and** open apply URL (or open all marked rows in background tabs) |
+| `O` (Shift+o) | Open apply URL(s) in background browser tab(s) (supports marked rows) |
 | `p` | QuickLook preview of the staged resume |
 | `1` / `2` / `3` | Force resume archetype (`swe_backend`, `data_eng`, `analytics_msba`) and re-copy path |
 
