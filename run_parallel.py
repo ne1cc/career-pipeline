@@ -176,10 +176,13 @@ def main():
     - Propagates launch and filesystem errors after cleaning up children.
     Limits: Search scripts save at completion; timed-out in-memory rows are lost.
     """
-    # 1. Validate the deadline before moving prior output or launching children.
-    task_timeout = float(os.environ.get("JOBSPY_TASK_TIMEOUT_SEC", "7200"))
+    # 1. Validate the deadline and concurrency before moving prior output or launching children.
+    task_timeout = float(os.environ.get("JOBSPY_TASK_TIMEOUT_SEC", "3600"))
     if not math.isfinite(task_timeout) or task_timeout <= 0:
         raise ValueError("JOBSPY_TASK_TIMEOUT_SEC must be a positive finite number")
+    max_board_concurrency = int(os.environ.get("JOBSPY_MAX_BOARD_CONCURRENCY", "2"))
+    if max_board_concurrency <= 0:
+        raise ValueError("JOBSPY_MAX_BOARD_CONCURRENCY must be a positive integer")
 
     scripts = resolve_target_scripts(BASE_DIR, available_scripts=SCRIPTS)
 
@@ -324,38 +327,53 @@ def main():
         sig: signal.signal(sig, interrupted) for sig in (signal.SIGINT, signal.SIGTERM)
     }
     try:
-        # 4. Stagger board launches; each process owns its own monotonic deadline.
-        ordered = [s for s in scripts if s.name in IMMEDIATE_SCRAPERS] + [
-            s for s in scripts if s.name not in IMMEDIATE_SCRAPERS
-        ]
+        # 4. Run immediate scrapers first, then bound concurrent board scrapers to avoid 429s.
+        immediate_scripts = [s for s in scripts if s.name in IMMEDIATE_SCRAPERS]
+        board_queue = [s for s in scripts if s.name not in IMMEDIATE_SCRAPERS]
         stagger = float(os.environ.get("JOBSPY_STAGGER_SEC", "2.5"))
-        board_count = 0
-        for script in ordered:
-            if script.name not in IMMEDIATE_SCRAPERS:
-                if board_count and stagger > 0:
-                    time.sleep(stagger)
-                board_count += 1
+        for script in immediate_scripts:
             start_attempt(script)
 
-        first_wave = list(attempts)
-        while any(not a["finished"] for a in first_wave):
-            for attempt in first_wave:
+        active_boards: list[dict] = []
+        last_board_launch = 0.0
+
+        def launch_next_boards() -> None:
+            nonlocal last_board_launch
+            while board_queue and len(active_boards) < max_board_concurrency:
+                if last_board_launch and stagger > 0:
+                    elapsed_since = time.monotonic() - last_board_launch
+                    if elapsed_since < stagger:
+                        time.sleep(stagger - elapsed_since)
+                active_boards.append(start_attempt(board_queue.pop(0)))
+                last_board_launch = time.monotonic()
+
+        launch_next_boards()
+        while board_queue or any(not a["finished"] for a in attempts):
+            for attempt in list(attempts):
                 if attempt["finished"]:
                     continue
                 if attempt["process"].poll() is not None:
                     finish_attempt(attempt)
                 elif time.monotonic() - attempt["start"] >= task_timeout:
                     finish_attempt(attempt, timed_out=True)
-            if any(not a["finished"] for a in first_wave):
+            active_boards = [a for a in active_boards if not a["finished"]]
+            launch_next_boards()
+            if board_queue or any(not a["finished"] for a in attempts):
                 time.sleep(min(5, task_timeout))
 
-        # 5. Retry failed/low-yield tasks once, retaining usable first-wave output.
+        # 5. Retry failed/low-yield tasks once, skipping timed-out tasks that already saved usable rows.
         min_rows = int(os.environ.get("JOBSPY_MIN_ROWS", "5"))
         retry_scripts = [
             s
             for s in scripts
-            if task_states[s.name]["status"] == "failed"
-            or task_states[s.name]["row_count"] < min_rows
+            if (
+                task_states[s.name]["status"] == "failed"
+                or task_states[s.name]["row_count"] < min_rows
+            )
+            and not (
+                "timed out" in (task_states[s.name].get("error") or "").lower()
+                and task_states[s.name]["row_count"] >= min_rows
+            )
         ]
         if os.environ.get("JOBSPY_DISABLE_RETRY") != "1" and retry_scripts:
             cooldown = float(os.environ.get("JOBSPY_RETRY_COOLDOWN_SEC", "15"))
