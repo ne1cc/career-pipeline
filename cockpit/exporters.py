@@ -464,3 +464,71 @@ def build_base_resumes(
             generated.extend([docx_out, pdf_out])
 
     return generated
+
+
+def export_jobs_xlsx(
+    rows: list[dict[str, Any]],
+    output_path: Path | str,
+    *,
+    sheet_name: str = "Filtered Jobs",
+) -> Path:
+    """Export Cockpit job rows to a formatted `.xlsx` workbook.
+
+    Contract:
+    - Creates parent directories if needed and appends `.xlsx` if missing.
+    - Formats the worksheet using `excel_formatter.format_funnel_worksheet` (header styling,
+      frozen header row, AutoFilter, clickable `Apply →` hyperlinks, and readable widths).
+    - Returns the resolved output `Path`.
+    """
+    import sys
+    import pandas as pd
+    from cockpit.normalizer import REPO_ROOT
+
+    # 1. Ensure excel_formatter at repo root is importable regardless of launch cwd.
+    try:
+        from excel_formatter import format_funnel_worksheet
+    except ImportError:
+        if (REPO_ROOT / "excel_formatter.py").exists() and str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from excel_formatter import format_funnel_worksheet
+
+    out = Path(output_path).expanduser()
+    if out.suffix.lower() != ".xlsx":
+        out = out.with_suffix(".xlsx")
+    out = out.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    # 2. Build executive-friendly columns matching Cockpit's display values.
+    records = [
+        {
+            "Score": round(float(r["priority_score"]), 1) if r.get("priority_score") is not None else "",
+            "Fit": round(float(r["fit_score"]), 1) if r.get("fit_score") is not None else "",
+            "Match": round(float(r["match_score"]), 0) if r.get("match_score") is not None else "",
+            "Company": r.get("company") or "",
+            "Title": r.get("title") or "",
+            "Location": r.get("location") or "",
+            "Remote": "Yes" if r.get("is_remote") else "No",
+            "Site": r.get("site") or "",
+            "Posted": r.get("date_posted") or "",
+            "Status": "NEW" if r.get("status") == "QUEUED" else (r.get("status") or ""),
+            "Saved": "Yes" if r.get("is_saved") else "No",
+            "Archetype": r.get("resume_archetype") or "",
+            "Apply Link": r.get("apply_url") or "",
+            "Notes": r.get("notes") or "",
+        }
+        for r in rows
+    ]
+    columns = [
+        "Score", "Fit", "Match", "Company", "Title", "Location",
+        "Remote", "Site", "Posted", "Status", "Saved", "Archetype",
+        "Apply Link", "Notes",
+    ]
+    df = pd.DataFrame(records, columns=columns)
+
+    # 3. Write workbook and apply funnel worksheet formatting.
+    safe_sheet = sheet_name[:31]
+    with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name=safe_sheet, index=False)
+        format_funnel_worksheet(writer.book[safe_sheet], df)
+
+    return out
