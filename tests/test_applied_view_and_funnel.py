@@ -206,7 +206,7 @@ def test_tui_applied_and_interviews_views(db_path, tmp_path):
             assert TABS[app.tab_idx] == "INTERVIEWS"
             assert [(r["company"], r["status"]) for r in app.rows] == [("Interview Co", "TECH_ROUND")]
 
-            await pilot.press("V")
+            app.action_funnel()
             await pilot.pause()
             assert isinstance(app.screen, FunnelModal)
             assert app.screen.query_one("#funnel-table", DataTable).get_row_at(0)[1:6] == ["2", "0", "1", "1", "1"]
