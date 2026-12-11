@@ -1337,12 +1337,20 @@ class JobCockpitApp(App[None]):
                 self.notify("No cover letter generated yet.", severity="warning")
 
     def action_open_folder(self) -> None:
-        if job := self._job():
+        """Open job artifact folder(s) in Finder for marked rows or the cursor row."""
+        targets = self._targets()
+        if not targets:
+            return
+        opened = 0
+        for job in targets:
             folder_p = Path(job.get("folder_path") or intel.job_folder_path(job, self.export_dir))
             if folder_p.exists():
                 macos.open_file(folder_p)
-            else:
-                self.notify("Job folder not created on disk yet.", severity="warning")
+                opened += 1
+        if not opened:
+            self.notify("Job folder not created on disk yet.", severity="warning")
+        elif len(targets) > 1:
+            self.notify(f"Opened {opened} job folder(s)")
 
     def action_prefill(self) -> None:
         if job := self._job():
@@ -1530,13 +1538,25 @@ class JobCockpitApp(App[None]):
             macos.open_url(linkedin_referral_url(job["company"]))
 
     def action_open_dossier(self) -> None:
-        if job := self._job():
+        """Open interview dossier(s) for marked rows or the cursor row."""
+        targets = self._targets()
+        if not targets:
+            return
+        opened = 0
+        missing = 0
+        for job in targets:
             path_str = job.get("intel_path")
             p = Path(path_str) if path_str else intel.dossier_path(job, self.export_dir)
             if p.exists():
                 macos.open_file(p)
+                opened += 1
             else:
-                self.notify("Dossier not found on disk yet.", severity="warning")
+                missing += 1
+        if opened == 0:
+            self.notify("Dossier not found on disk yet — press b or M to create.", severity="warning")
+        elif len(targets) > 1:
+            extra = f" ({missing} not created yet)" if missing else ""
+            self.notify(f"Opened {opened} dossier(s){extra}")
 
     def action_edit_dossier(self) -> None:
         if job := self._job():

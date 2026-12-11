@@ -90,11 +90,11 @@ Run these using the `cockpit` alias or `python -m cockpit.cli`:
 ### Dossiers, Artifacts & Application
 | Key | Does |
 |---|---|
-| `b` | Bookmark / save job and generate full AI packaging & dossier |
-| `i` | Open the generated interview dossier in default viewer (`05_interview_dossier.md`) |
+| `b` | Bookmark / save job(s) and generate AI packaging & dossier(s) (supports marked rows) |
+| `i` | Open the generated interview dossier(s) in default viewer (supports marked rows) |
 | `e` | Edit dossier in Neovim / `$EDITOR` (cleanly suspends TUI, restores on `:q`) |
 | `I` | Re-queue and re-run AI intel evaluation |
-| `X` (Shift+x) | Open the job's artifact folder in Finder (contains all 8 MD files & exports PDF/DOCX) |
+| `X` (Shift+x) | Open job artifact folder(s) in Finder (supports marked rows) |
 | `c` | Copy tailored cover letter path to clipboard |
 | `o` or `Enter` | Copy tailored resume path to clipboard **and** open apply URL |
 | `O` (Shift+o) | Same as `o`, but opens in a background browser tab |
@@ -118,6 +118,10 @@ Run these using the `cockpit` alias or `python -m cockpit.cli`:
 |---|---|
 | `x` | Dismiss the job (bad fit / not exploring): row dims and `j`/`k` skip it. Persists; `x` again in the `DISMISSED` view (`f`) restores it |
 | `space` | Mark / unmark the row for batch actions (shown with `●`) and advance |
+| `Shift+↓` / `Shift+↑` | Extend the selection down / up |
+| `V` | Visual mode: `j`/`k` extend the selection; `V` again or `Esc` cancels |
+| Shift-click / Ctrl-click | Select a range / toggle one row |
+| `W` | Export jobs to `.xlsx` |
 | `Esc` | Clear all marks |
 | `o` / `O` | With marks: open every marked apply page in background tabs (no clipboard copy) |
 | `I` | With marks: re-queue AI intel for every marked job |
