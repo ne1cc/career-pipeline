@@ -11,9 +11,11 @@ from typing import Any, Callable
 from rich.markup import escape
 from rich.style import Style
 from rich.text import Text
+from textual import events
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.coordinate import Coordinate
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Input, Label, Markdown, Static
 from textual.worker import Worker, WorkerState, get_current_worker
@@ -327,6 +329,7 @@ class CockpitTable(DataTable):
         self.marked_row_keys: set[str] = set()
         self.skipped_row_keys: set[str] = set()
         self.opened_row_keys: set[Any] = set()  # jobs whose application page was already opened: dimmed
+        self._suppress_click_select: bool = False
 
     def _next_live_row(self, step: int) -> int | None:
         """Nearest row in `step` direction whose key is not skipped (dismissed); None at the edge."""
@@ -372,6 +375,34 @@ class CockpitTable(DataTable):
             if any(k in self.highlighted_row_keys for k in keys):
                 return style + Style(bgcolor="grey23")
         return style
+
+    def _post_selected_message(self) -> None:
+        if self._suppress_click_select:
+            self._suppress_click_select = False
+            return
+        super()._post_selected_message()
+
+    async def _on_click(self, event: events.Click) -> None:
+        """Handle Cmd/Ctrl-click toggle, Shift-click range select, and plain click anchor reset."""
+        meta = event.style.meta
+        if "row" in meta and "column" in meta:
+            row_index = meta["row"]
+            column_index = meta["column"]
+            if row_index >= 0 and self.show_cursor and self.cursor_type != "none":
+                if event.meta or event.ctrl or event.shift:
+                    # Suppress DataTable._on_click's RowSelected (runs after us in MRO) when we move cursor_coordinate.
+                    self._suppress_click_select = True
+                    self.call_later(setattr, self, "_suppress_click_select", False)
+                    if hasattr(self.app, "_handle_row_click_select"):
+                        self.app._handle_row_click_select(
+                            row_index, shift=event.shift, toggle=bool(event.meta or event.ctrl)
+                        )
+                    self.cursor_coordinate = Coordinate(row_index, column_index)
+                    self._scroll_cursor_into_view(animate=True)
+                    event.stop()
+                    return
+                if hasattr(self.app, "_handle_plain_row_click"):
+                    self.app._handle_plain_row_click(row_index)
 
 
 AUTOFILL_PROFILE_DIR = (
@@ -426,6 +457,10 @@ class JobCockpitApp(App[None]):
         Binding("shift+k", "scroll_jd(-3)", "JD ↑", show=False),
         # --- Triage & Marks ---
         Binding("space", "toggle_mark", "Mark"),
+        Binding("V", "visual_mode", "Visual"),
+        Binding("shift+v", "visual_mode", "Visual", show=False),
+        Binding("shift+down", "select_shift(1)", "Select ↓", show=False),
+        Binding("shift+up", "select_shift(-1)", "Select ↑", show=False),
         Binding("escape", "clear_marks", "Clear marks", show=False),
         Binding("a", "mark('APPLIED')", "Applied"),
         Binding("s", "mark('SKIPPED')", "Skip"),
@@ -472,8 +507,6 @@ class JobCockpitApp(App[None]):
         Binding("X", "open_folder", "Folder"),
         Binding("shift+x", "open_folder", "Folder", show=False),
         Binding("m", "move_stage", "Stage"),
-        Binding("V", "funnel", "Funnel"),
-        Binding("shift+v", "funnel", "Funnel", show=False),
         Binding("1", "archetype('swe_backend')", "swe"),
         Binding("2", "archetype('data_eng')", "data"),
         Binding("3", "archetype('analytics_msba')", "analytics"),
@@ -531,6 +564,8 @@ class JobCockpitApp(App[None]):
         self._titles_cancel: intel.CancelScope | None = None  # set while a grouping runs
         self._titles_regroup = False  # next grouping ignores the saved title -> role map
         self.marked: set[str] = set()
+        self._selection_anchor: int | None = None
+        self._visual_mode: bool = False
         self._bulk_confirm: frozenset[str] | None = None  # marked set awaiting a second G press
         self._dossier_wait: set[str] = set()  # jobs whose dossier this session is waiting on
 
@@ -713,12 +748,9 @@ class JobCockpitApp(App[None]):
             else:
                 fit_str = "—"
 
-            score_str = f"★ {r['priority_score']:.0f}" if is_saved else f"{r['priority_score']:.0f}"
+            score_str = self._score_cell(r, tracking)
             if tracking:
                 fit_str = f"{r['age_days']}d" if r.get("age_days") is not None else "—"
-                score_str = apply_mode(r)
-            if r["dedup_key"] in self.marked:
-                score_str = f"● {score_str}"  # glyph so marks are not colour-only
 
             match_val = r.get("match_score")
             match_str = f"{match_val:.0f}" if match_val is not None else "—"
@@ -772,7 +804,79 @@ class JobCockpitApp(App[None]):
             if n
         ]
         dossiers = f"   [b]Dossiers:[/b] [yellow]{' · '.join(parts)}[/yellow]" if parts else "   [dim]Dossiers: idle[/dim]"
-        self.query_one("#score", Static).update(escape(self._score_base) + dossiers)
+        if self._visual_mode:
+            sel = f"   [reverse cyan] VISUAL ({len(self.marked)}) [/reverse cyan]"
+        elif self.marked:
+            sel = f"   [cyan]{len(self.marked)} selected[/cyan]"
+        else:
+            sel = ""
+        self.query_one("#score", Static).update(escape(self._score_base) + dossiers + sel)
+
+    def _score_cell(self, r: dict[str, Any], tracking: bool) -> str:
+        """Format the Score cell text, including the ★ saved and ● marked prefixes."""
+        base = apply_mode(r) if tracking else (f"★ {r['priority_score']:.0f}" if r.get("is_saved") else f"{r['priority_score']:.0f}")
+        return f"● {base}" if r["dedup_key"] in self.marked else base
+
+    def _sync_marks_to_table(self) -> None:
+        """Update marked row styling, ● glyphs, and selection count without a DB reload.
+
+        Contract: preserves scroll position and cursor; skips rows whose mark state is unchanged.
+        """
+        table = self.query_one(CockpitTable)
+        tracking = self._tracking()
+        prev_marked = table.marked_row_keys
+        table.marked_row_keys = set(self.marked)
+        for r in self.rows:
+            key = r["dedup_key"]
+            if (key in self.marked) != (key in prev_marked):
+                cell = self._score_cell(r, tracking)
+                if key in table.skipped_row_keys:
+                    cell = Text(cell, style="dim")
+                table.update_cell(key, "score", cell)
+        table.refresh()
+        self._render_score(self._last_dossier_counts)
+
+    def _select_range(self, start_row: int, end_row: int, *, clear: bool = True) -> None:
+        """Mark all live (non-dismissed) rows between `start_row` and `end_row` inclusive."""
+        if not self.rows:
+            return
+        table = self.query_one(CockpitTable)
+        lo = max(0, min(start_row, end_row))
+        hi = min(len(self.rows) - 1, max(start_row, end_row))
+        keys = {
+            self.rows[i]["dedup_key"]
+            for i in range(lo, hi + 1)
+            if self.rows[i]["dedup_key"] not in table.skipped_row_keys
+        }
+        if clear:
+            self.marked = keys
+        else:
+            self.marked |= keys
+        self._sync_marks_to_table()
+
+    def _handle_row_click_select(self, row_index: int, *, shift: bool, toggle: bool) -> None:
+        """Handle Cmd/Ctrl-click and Shift-click multi-selection on table rows."""
+        if not (0 <= row_index < len(self.rows)):
+            return
+        self._visual_mode = False
+        if shift:
+            anchor = self._selection_anchor if self._selection_anchor is not None else self.query_one(CockpitTable).cursor_row
+            anchor = max(0, min(anchor, len(self.rows) - 1))
+            self._selection_anchor = anchor
+            self._select_range(anchor, row_index, clear=not toggle)
+        elif toggle:
+            key = self.rows[row_index]["dedup_key"]
+            self.marked ^= {key}
+            self._selection_anchor = row_index
+            self._sync_marks_to_table()
+
+    def _handle_plain_row_click(self, row_index: int) -> None:
+        """Plain click resets visual mode/marks (Finder-like) and anchors future Shift-clicks."""
+        self._visual_mode = False
+        self._selection_anchor = row_index
+        if self.marked:
+            self.marked.clear()
+            self._sync_marks_to_table()
 
     def _on_dossier_change(self) -> None:
         """Full reload (keeps cursor/scroll) so both the counter and the Fit column reflect finished dossiers.
@@ -1086,6 +1190,8 @@ class JobCockpitApp(App[None]):
         return f"[b]Timeline:[/b]\n{escape(chr(10).join(lines))}\n" if lines else ""
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.data_table.id == "table" and self._visual_mode and self._selection_anchor is not None:
+            self._select_range(self._selection_anchor, event.cursor_row, clear=True)
         self._show(event.cursor_row)
         cur_job = self._job()
         cur_key = cur_job.get("dedup_key") if cur_job else None
@@ -1166,6 +1272,8 @@ class JobCockpitApp(App[None]):
             for job in targets:
                 macos.open_url(self._apply_target(job), background=True)
                 self._record_view(job)
+            self._visual_mode = False
+            self._render_score(self._last_dossier_counts)
             self.notify(f"Opened {len(targets)} apply pages in background tabs")
         elif job := self._job():
             self._stage_one(job, background)
@@ -1495,6 +1603,27 @@ class JobCockpitApp(App[None]):
         return saved
 
     def action_toggle_save(self) -> None:
+        if self.marked:
+            targets = self._targets()
+            if not targets:
+                return
+            row = self.query_one(DataTable).cursor_row
+            cur = self._job()
+            unsaved = [j for j in targets if not j.get("is_saved")]
+            if unsaved:
+                n = self._save_jobs(unsaved)
+                self.notify(f"Saved {n} job(s); generating dossiers in the background…")
+            else:
+                with session(self.db_path) as con:
+                    for job in targets:
+                        job_folder = intel.job_folder_path(job, self.export_dir)
+                        toggle_saved(con, job["dedup_key"], intel_path=str(job_folder / "05_interview_dossier.md"), folder_path=str(job_folder))
+                self.notify(f"Unsaved {len(targets)} job(s)")
+            self.marked.clear()
+            self._visual_mode = False
+            self._selection_anchor = None
+            self._reload(row, preserve_key=cur["dedup_key"] if cur else None)
+            return
         if job := self._job():
             row = self.query_one(DataTable).cursor_row
             key = job["dedup_key"]
@@ -1546,11 +1675,41 @@ class JobCockpitApp(App[None]):
             self._reload(preserve_key=job["dedup_key"])
             self.query_one(CockpitTable).action_cursor_down()
 
+    def action_visual_mode(self) -> None:
+        """Toggle Vim-style Visual Line selection (`V`): anchors on cursor row and selects as `j`/`k` move."""
+        if not self.rows:
+            return
+        table = self.query_one(CockpitTable)
+        if self._visual_mode:
+            self._visual_mode = False
+            self._selection_anchor = None
+            self.marked.clear()
+            self._sync_marks_to_table()
+            return
+        self._visual_mode = True
+        self._selection_anchor = table.cursor_row
+        self._select_range(self._selection_anchor, table.cursor_row, clear=True)
+
+    def action_select_shift(self, step: int) -> None:
+        """Extend Finder-style range selection one live row up or down (`Shift+Up`/`Shift+Down`)."""
+        if not self.rows:
+            return
+        table = self.query_one(CockpitTable)
+        self._visual_mode = False
+        if self._selection_anchor is None or not self.marked:
+            self._selection_anchor = table.cursor_row
+        if (nxt := table._next_live_row(step)) is not None:
+            table.move_cursor(row=nxt)
+        self._select_range(self._selection_anchor, table.cursor_row, clear=True)
+
     def action_clear_marks(self) -> None:
+        changed = bool(self.marked or self._visual_mode)
+        self._visual_mode = False
+        self._selection_anchor = None
         if self.marked:
             self.marked.clear()
-            cur = self._job()
-            self._reload(preserve_key=cur["dedup_key"] if cur else None)
+        if changed:
+            self._sync_marks_to_table()
 
     def action_dismiss(self) -> None:
         """Marked rows (or the cursor row) become dismissed; if all already are, they are restored instead."""
@@ -1562,6 +1721,8 @@ class JobCockpitApp(App[None]):
         with session(self.db_path) as con:
             set_dismissed(con, [j["dedup_key"] for j in targets], dismiss)
         self.marked.clear()
+        self._visual_mode = False
+        self._selection_anchor = None
         self._reload(row)
         self.query_one(CockpitTable).action_cursor_down()
 
@@ -1575,6 +1736,8 @@ class JobCockpitApp(App[None]):
             for job in targets:
                 self.undo_stack.append((job["dedup_key"], transition_job_state(con, job["dedup_key"], FunnelState.SKIPPED, "tui")))
         self.marked.clear()
+        self._visual_mode = False
+        self._selection_anchor = None
         self.notify(f"Skipped {len(targets)} jobs (z undoes one at a time)")
         self._reload(row)
 
@@ -1602,6 +1765,8 @@ class JobCockpitApp(App[None]):
         have = statuses.count("done")
         row = self.query_one(DataTable).cursor_row
         self.marked.clear()
+        self._visual_mode = False
+        self._selection_anchor = None
         self.notify(f"Queued {len(keys) - have} dossiers ({have} already done). Generating 3 at a time.")
         self._reload(row)
         self._kick_intel()
@@ -1633,8 +1798,23 @@ class JobCockpitApp(App[None]):
         self._reload(row + 1 if still_listed else row)
 
     def action_mark(self, status: str) -> None:
+        target_status = FunnelState(status)
+        if self.marked:
+            targets = self._targets()
+            if not targets:
+                return
+            row = self.query_one(DataTable).cursor_row
+            with session(self.db_path) as con:
+                for job in targets:
+                    self.undo_stack.append((job["dedup_key"], transition_job_state(con, job["dedup_key"], target_status, "tui")))
+            self.marked.clear()
+            self._visual_mode = False
+            self._selection_anchor = None
+            self.notify(f"{shown(target_status.value)} {len(targets)} jobs (z undoes one at a time)")
+            self._reload(row)
+            return
         if job := self._job():
-            self._mark(job["dedup_key"], FunnelState(status))
+            self._mark(job["dedup_key"], target_status)
 
     def action_move_stage(self) -> None:
         """`m`: record the stage an applied job has reached, keeping the cursor where it was."""
