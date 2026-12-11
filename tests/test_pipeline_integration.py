@@ -238,6 +238,58 @@ def test_email_wrapper_raises_handled_error(tmp_path):
         )
 
 
+def test_send_email_supports_multiple_receivers(monkeypatch, tmp_path):
+    excel_file = tmp_path / "report.xlsx"
+    excel_file.write_bytes(b"xlsx-bytes")
+
+    sent = {}
+
+    class FakeSMTP:
+        def __init__(self, host, port):
+            sent["host"] = host
+            sent["port"] = port
+
+        def starttls(self):
+            pass
+
+        def login(self, user, password):
+            sent["login"] = (user, password)
+
+        def sendmail(self, from_addr, to_addrs, msg_text):
+            sent["from"] = from_addr
+            sent["to"] = to_addrs
+            sent["msg"] = msg_text
+
+        def quit(self):
+            pass
+
+    monkeypatch.setattr(run_pipeline.smtplib, "SMTP", FakeSMTP)
+
+    config = {
+        "sender_email": "sender@example.com",
+        "sender_password": "app-password",
+        "receiver_email": ["first@example.com", "second@example.com"],
+        "smtp_server": "smtp.gmail.com",
+        "smtp_port": 587,
+    }
+    assert run_pipeline.is_email_configured(config) is True
+    run_pipeline.send_email_with_attachment(config, excel_file, {}, False)
+
+    assert sent["from"] == "sender@example.com"
+    assert sent["to"] == ["first@example.com", "second@example.com"]
+    assert "To: first@example.com, second@example.com" in sent["msg"]
+
+    # Also verify comma-separated string and placeholder filtering
+    assert run_pipeline.is_email_configured({
+        "sender_email": "sender@example.com",
+        "sender_password": "app-password",
+        "receiver_email": "RECIPIENT_EMAIL@gmail.com",
+    }) is False
+    assert run_pipeline._parse_receiver_emails({
+        "receiver_email": "a@example.com, b@example.com",
+    }) == ["a@example.com", "b@example.com"]
+
+
 def test_both_stage_failures_remain_visible(mocked_pipeline, monkeypatch, tmp_path):
     def fail_email(*args):
         raise RuntimeError("email unavailable")

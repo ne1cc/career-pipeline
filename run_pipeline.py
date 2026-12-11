@@ -130,17 +130,32 @@ EMAIL_PLACEHOLDERS = {
 }
 
 
+def _parse_receiver_emails(config: dict) -> list[str]:
+    """Return configured non-placeholder receiver email addresses from config."""
+    raw = config.get("receiver_email") or config.get("recipient_email")
+    if isinstance(raw, str):
+        candidates = raw.split(",")
+    elif isinstance(raw, list):
+        candidates = [item for item in raw if isinstance(item, str)]
+    else:
+        return []
+    return [
+        addr.strip()
+        for addr in candidates
+        if addr.strip() and addr.strip() not in EMAIL_PLACEHOLDERS
+    ]
+
+
 def is_email_configured(config: dict) -> bool:
     if config.get("email_enabled") is False:
         return False
     sender_email = config.get("sender_email")
     sender_password = config.get("sender_password")
-    receiver_email = config.get("receiver_email") or config.get("recipient_email")
     if not sender_email or sender_email in EMAIL_PLACEHOLDERS:
         return False
     if not sender_password or sender_password in EMAIL_PLACEHOLDERS:
         return False
-    if not receiver_email or receiver_email in EMAIL_PLACEHOLDERS:
+    if not _parse_receiver_emails(config):
         return False
     return True
 
@@ -338,7 +353,7 @@ def send_email_with_attachment(config, excel_path, stats, has_previous_run):
 
     sender_email = config.get("sender_email")
     sender_password = config.get("sender_password")
-    receiver_email = config.get("receiver_email") or config.get("recipient_email")
+    receiver_emails = _parse_receiver_emails(config)
     smtp_server = config.get("smtp_server", "smtp.gmail.com")
     smtp_port = config.get("smtp_port", 587)
 
@@ -347,7 +362,7 @@ def send_email_with_attachment(config, excel_path, stats, has_previous_run):
     # Create the message container
     msg = MIMEMultipart()
     msg['From'] = sender_email
-    msg['To'] = receiver_email
+    msg['To'] = ", ".join(receiver_emails)
     msg['Subject'] = f"Daily Job Scraper Report - {datetime.now().strftime('%Y-%m-%d')}"
 
     funnel_stats = stats.get("funnel", {}) if isinstance(stats, dict) else {}
@@ -401,7 +416,7 @@ def send_email_with_attachment(config, excel_path, stats, has_previous_run):
 
         print("Sending email...")
         text = msg.as_string()
-        server.sendmail(sender_email, receiver_email, text)
+        server.sendmail(sender_email, receiver_emails, text)
         server.quit()
         print("Email sent successfully!")
 
