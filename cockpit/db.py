@@ -293,6 +293,7 @@ def upsert_jobspy_frame(
         row_dict["matched_skills"] = shadow.matched_skills_json
         row_dict["seniority_penalty"] = shadow.seniority_penalty
         row_dict["ab_group"] = assign_ab_group()
+        row_dict["_is_linkedin"] = "linkedin.com" in (j.apply_url or "").lower()
         rows.append(row_dict)
         if r.get("segment"):
             pairs.add((j.dedup_key, r["segment"]))
@@ -326,11 +327,14 @@ def upsert_jobspy_frame(
             "matched_skills": pl.String,
             "seniority_penalty": pl.Int32,
             "ab_group": pl.String,
+            "_is_linkedin": pl.Boolean,
         }
         batch = (
             pl.DataFrame(rows, schema=schema)
-            .sort("priority_score", descending=True, maintain_order=True)
+            # Prefer non-LinkedIn ATS URLs over LinkedIn redirect links, then highest score.
+            .sort(["_is_linkedin", "priority_score"], descending=[False, True], maintain_order=True)
             .unique(subset="dedup_key", keep="first", maintain_order=True)
+            .drop("_is_linkedin")
         )
         before = con.execute("SELECT count(*) FROM jobs_master").fetchall()[0][0]
         con.register("incoming", batch.to_arrow())
@@ -338,6 +342,14 @@ def upsert_jobspy_frame(
             con.execute(
                 f"INSERT INTO jobs_master ({_INSERT_COLS}) SELECT {_INSERT_COLS} FROM incoming "
                 "ON CONFLICT (dedup_key) DO UPDATE SET "
+                "apply_url = CASE "
+                "WHEN lower(jobs_master.apply_url) LIKE '%linkedin.com%' "
+                "AND lower(EXCLUDED.apply_url) NOT LIKE '%linkedin.com%' "
+                "THEN EXCLUDED.apply_url ELSE jobs_master.apply_url END, "
+                "site = CASE "
+                "WHEN lower(jobs_master.apply_url) LIKE '%linkedin.com%' "
+                "AND lower(EXCLUDED.apply_url) NOT LIKE '%linkedin.com%' "
+                "THEN COALESCE(EXCLUDED.site, jobs_master.site) ELSE jobs_master.site END, "
                 "is_internship = COALESCE(jobs_master.is_internship, EXCLUDED.is_internship), "
                 "mentions_2027 = COALESCE(jobs_master.mentions_2027, EXCLUDED.mentions_2027), "
                 "wrong_season = COALESCE(jobs_master.wrong_season, EXCLUDED.wrong_season), "
@@ -739,8 +751,17 @@ def _job_filter(
         clauses.append("dedup_key IN (SELECT dedup_key FROM job_segments WHERE segment = ?)")
         params.append(segment)
     if location and status != "SAVED":
-        clauses.append("(lower(COALESCE(location, '')) LIKE ? OR (is_remote AND ? = 'remote'))")
-        params += [f"%{location.lower()}%", location.lower()]
+        loc_q = location.strip().lower()
+        if loc_q == "wa":
+            # Word-boundary WA / Washington state match, excluding Washington, DC / D.C.
+            clauses.append(
+                "(regexp_matches(COALESCE(location, ''), '(?i)\\bWA\\b') "
+                "OR (regexp_matches(COALESCE(location, ''), '(?i)\\bwashington\\b') "
+                "AND NOT regexp_matches(COALESCE(location, ''), '(?i)\\bwashington,?\\s*d\\.?c\\.?\\b')))"
+            )
+        else:
+            clauses.append("(lower(COALESCE(location, '')) LIKE ? OR (is_remote AND ? = 'remote'))")
+            params += [f"%{loc_q}%", loc_q]
     if date_filter:
         norm_date = date_filter.strip().replace("-", "_").replace("/", "_")
         clauses.append(

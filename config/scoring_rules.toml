@@ -39,7 +39,8 @@ title_exclude = [
   "nurse", "rn", "lpn", "physician", "therapist", "pharmacist",
   "dental", "veterinary", "security guard", "security officer",
   "cashier", "barista", "cook", "chef", "recruiter", "talent acquisition",
-  "paralegal", "attorney", "counsel", "caregiver", "social worker"
+  "paralegal", "attorney", "counsel", "caregiver", "social worker",
+  "retail", "stock associate", "café", "cafe", "field service", "claims adjuster", "bcba"
 ]
 
 # JD body phrases that trigger the -100.0 penalty
