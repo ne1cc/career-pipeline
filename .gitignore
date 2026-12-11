@@ -51,3 +51,6 @@ documents/*
 .claude/
 .gemini/
 
+
+# personal writing samples (private)
+config/career_ops/writing-samples.md
