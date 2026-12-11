@@ -253,7 +253,11 @@ def _text(value: Any) -> str | None:
 def normalize_row(row: Mapping[str, Any], rules: Mapping[str, Any]) -> JobRow | None:
     """Return None when company, title or an apply URL is missing."""
     company, title = _text(row.get("company")), _text(row.get("title"))
-    apply_url = _text(row.get("job_url_direct")) or _text(row.get("job_url"))
+    direct_url, board_url = _text(row.get("job_url_direct")), _text(row.get("job_url"))
+    if direct_url and board_url and "linkedin.com" in direct_url.lower() and "linkedin.com" not in board_url.lower():
+        apply_url = board_url
+    else:
+        apply_url = direct_url or board_url
     if not (company and title and apply_url):
         return None
     c_norm = norm_company(company)

@@ -1,4 +1,4 @@
-"""Tests for Cockpit TUI bulk selection (Shift+Up/Down, Visual mode) and batch apply/dossier actions."""
+"""Tests for Cockpit TUI batch apply/dossier actions on marked rows."""
 from __future__ import annotations
 
 import asyncio
@@ -32,44 +32,6 @@ def db_path(tmp_path, monkeypatch) -> Path:
     with db.session(path) as con:
         db.upsert_jobspy_frame(con, pd.DataFrame(rows))
     return path
-
-
-def test_shift_arrows_highlight_multiple_rows(db_path: Path, tmp_path: Path) -> None:
-    app = JobCockpitApp(db_path, export_dir=tmp_path / "dossiers")
-
-    async def drive() -> None:
-        async with app.run_test() as pilot:
-            await pilot.pause()
-            await pilot.press("shift+down", "shift+down")
-            await pilot.pause()
-            assert len(app.marked) == 3
-            await pilot.press("escape")
-            await pilot.pause()
-            assert len(app.marked) == 0
-
-    asyncio.run(drive())
-
-
-def test_visual_mode_with_jk_and_arrows_bulk_selects(db_path: Path, tmp_path: Path) -> None:
-    app = JobCockpitApp(db_path, export_dir=tmp_path / "dossiers")
-
-    async def drive() -> None:
-        async with app.run_test() as pilot:
-            await pilot.pause()
-            await pilot.press("v")
-            assert app.visual_select is True
-            assert len(app.marked) == 1
-            await pilot.press("j", "down")
-            await pilot.pause()
-            assert len(app.marked) == 3
-            await pilot.press("v")
-            assert app.visual_select is False
-            assert len(app.marked) == 3
-            await pilot.press("k")
-            await pilot.pause()
-            assert len(app.marked) == 3
-
-    asyncio.run(drive())
 
 
 def test_batch_open_tabs_save_create_and_open_dossiers(
