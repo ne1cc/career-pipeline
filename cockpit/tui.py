@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -20,7 +22,7 @@ from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Input, Label, Markdown, Static
 from textual.worker import Worker, WorkerState, get_current_worker
 
-from cockpit import autofill, drafts, intel, macos, prefill as prefill_mod, titles
+from cockpit import autofill, drafts, exporters, intel, macos, prefill as prefill_mod, titles
 from cockpit.db import (
     DAILY_GOAL,
     DB_PATH,
@@ -513,6 +515,8 @@ class JobCockpitApp(App[None]):
         # --- System ---
         Binding("H", "segment", "Sheet"),
         Binding("shift+h", "segment", "Sheet", show=False),
+        Binding("W", "export_xlsx", "Export"),
+        Binding("shift+w", "export_xlsx", "Export", show=False),
         Binding("R", "sync", "Sync mail"),
         Binding("q", "quit", "Quit"),
         Binding("alt+shift+j", "quit", "Quit", show=False),
@@ -1654,6 +1658,49 @@ class JobCockpitApp(App[None]):
             self._reload(self.query_one(DataTable).cursor_row, preserve_key=cur["dedup_key"] if cur else None)
 
         self.push_screen(NoteModal(f"Save {len(todo)} job(s) in this view and generate {len(todo)} dossier(s)? (y/N)"), done)
+
+    def _default_export_path(self) -> Path:
+        """Build a descriptive default `.xlsx` path in `~/Downloads` reflecting active filters."""
+        parts = [TABS[self.tab_idx] or "ALL"]
+        if self.f_72h:
+            parts.append("72h")
+        if self.f_new_grad:
+            parts.append("new_grad")
+        if self.f_intern:
+            parts.append("intern")
+        if self.loc_query:
+            parts.append(self.loc_query)
+        if self.segment:
+            parts.append(self.segment)
+        if self.search_query:
+            parts.append(self.search_query)
+        slug = re.sub(r"[^A-Za-z0-9_-]+", "_", "_".join(parts)).strip("_") or "jobs"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        return Path.home() / "Downloads" / f"cockpit_{slug}_{stamp}.xlsx"
+
+    def action_export_xlsx(self) -> None:
+        """Export marked jobs (or the entire current filtered list) to a formatted `.xlsx` workbook."""
+        rows_to_export = self._targets() if self.marked else list(self.rows)
+        if not rows_to_export:
+            self.notify("No jobs in current view to export.", severity="warning")
+            return
+        scope = "selected" if self.marked else "filtered"
+        default_path = str(self._default_export_path())
+
+        def done(path_str: str | None) -> None:
+            if not path_str or not path_str.strip():
+                return
+            try:
+                out = exporters.export_jobs_xlsx(rows_to_export, path_str.strip())
+            except Exception as exc:
+                self.notify(f"Export failed: {exc}", severity="error")
+                return
+            self.notify(f"Exported {len(rows_to_export)} {scope} jobs to {out.name}")
+
+        self.push_screen(
+            NoteModal(f"Export {len(rows_to_export)} {scope} jobs to .xlsx", initial_value=default_path),
+            done,
+        )
 
     def action_rerun_intel(self) -> None:
         targets = self._targets()
