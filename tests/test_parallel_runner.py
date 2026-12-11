@@ -272,3 +272,63 @@ out = Path(os.environ["JOBSPY_RESULTS_DIR"])
     assert run_parallel.count_csv_rows(results / "seattle_jobs.csv") == 1
 
 
+def test_timed_out_task_with_enough_rows_skips_retry(runner, monkeypatch):
+    root, results, configure = runner
+    script = root / "search_jobs_remote.py"
+    script.write_text("""import os, time
+from pathlib import Path
+counter = Path(__file__).with_suffix(".calls")
+n = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(n + 1))
+out = Path(os.environ["JOBSPY_RESULTS_DIR"])
+out.mkdir(parents=True, exist_ok=True)
+rows = [f"indeed,Analyst,https://example.com/{i}\\n" for i in range(6)]
+(out / "remote_jobs.csv").write_text("site,title,job_url\\n" + "".join(rows))
+time.sleep(0.4)
+""")
+    monkeypatch.setattr(run_parallel, "SCRIPTS", [script])
+    monkeypatch.setattr(
+        run_parallel, "EXPECTED_OUTPUTS", {script.name: "remote_jobs.csv"}
+    )
+    monkeypatch.setenv("JOBSPY_TASK_TIMEOUT_SEC", "0.1")
+    run_parallel.main()
+    assert script.with_suffix(".calls").read_text() == "1"
+    task = state(root)["tasks"][script.name]
+    assert task["row_count"] == 6
+    assert task["retried"] is False
+
+
+def test_max_board_concurrency_bounds_active_boards(runner, monkeypatch):
+    root, results, configure = runner
+    script1 = configure([2])
+    script2 = root / "search_jobs_seattle.py"
+    script2.write_text("""import os
+from pathlib import Path
+out = Path(os.environ["JOBSPY_RESULTS_DIR"])
+(out / "seattle_jobs.csv").write_text("site,title,job_url\\nindeed,Dev,https://example.com/s1\\n")
+""")
+    monkeypatch.setattr(run_parallel, "SCRIPTS", [script1, script2])
+    monkeypatch.setattr(
+        run_parallel,
+        "EXPECTED_OUTPUTS",
+        {script1.name: "remote_jobs.csv", script2.name: "seattle_jobs.csv"},
+    )
+    monkeypatch.setenv("JOBSPY_MAX_BOARD_CONCURRENCY", "1")
+    monkeypatch.setenv("JOBSPY_DISABLE_RETRY", "1")
+
+    active_at_launch = []
+    real_spawn = run_parallel.spawn_scraper_process
+    procs = []
+
+    def tracking_spawn(*args, **kwargs):
+        active_at_launch.append(sum(1 for p in procs if p.poll() is None))
+        res = real_spawn(*args, **kwargs)
+        procs.append(res[0])
+        return res
+
+    monkeypatch.setattr(run_parallel, "spawn_scraper_process", tracking_spawn)
+    run_parallel.main()
+    assert active_at_launch == [0, 0]
+
+
+
