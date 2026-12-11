@@ -250,12 +250,9 @@ def dossier_counts(con: duckdb.DuckDBPyConnection) -> dict[str, int]:
 
 
 def tmux_line(board: dict[str, int]) -> str:
+    """Format the compact tmux status-bar summary for queued jobs."""
     recent = f" (72h:{board.get('queued_72h', 0)})" if "queued_72h" in board else ""
-    return (
-        f"#[fg=green]Jobs: {board['applied_today']}/{DAILY_GOAL}#[default]"
-        f" | New:{board['queued']}{recent}"
-        f" | H:{board['hold']}"
-    )
+    return f"New:{board['queued']}{recent}"
 
 
 def write_tmux_cache(con: duckdb.DuckDBPyConnection) -> None:
