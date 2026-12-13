@@ -40,8 +40,27 @@ def copy_resume_path(resume_path: str) -> str:
     return path
 
 
+def _chrome_path() -> str | None:
+    """Installed chrome.exe from the Windows App Paths registry (per-user install first)."""
+    import winreg
+
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            return winreg.QueryValue(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe")
+        except OSError:
+            continue
+    return None
+
+
 def open_url(url: str, background: bool = False) -> None:
     if sys.platform == "win32":
+        # Launch Chrome itself: the shell would hand e.g. LinkedIn links to the app registered for that site.
+        if url.startswith(("https://", "http://")) and (chrome := _chrome_path()):
+            try:
+                subprocess.Popen([chrome, url])
+                return
+            except OSError:
+                pass
         webbrowser.open(url)
         return
     cmd = ["/usr/bin/open", "-g", url] if background else ["/usr/bin/open", url]
