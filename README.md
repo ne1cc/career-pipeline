@@ -94,6 +94,8 @@ Inside the Titles view: `Enter` shows only that role's jobs, `x` cycles the tier
 | Key | What it does |
 |---|---|
 | `space` | Mark / unmark the row (shown with `●`) and move down |
+| `Ctrl`+click | Add / remove one row; the highlighted row stays selected |
+| `Shift`+click | Select from the last clicked row to this one. On Windows use `Alt`+click: the terminal keeps `Shift`+click for copying text |
 | `Esc` | Clear all marks |
 | `G` | **Generate dossiers** for every marked job (or the cursor job if none are marked). Runs 3 at a time on your own claude/agy account. More than 10 marked asks you to press `G` again to confirm |
 | `o` / `O` | With marks: open every marked apply page in background tabs |

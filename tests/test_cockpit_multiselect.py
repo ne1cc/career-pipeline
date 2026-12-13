@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
-from cockpit import db, macos
+from cockpit import db, macos, tui
 from cockpit.tui import CockpitTable, FunnelModal, JobCockpitApp
 
 COMPANIES = ["Stripe", "Acme", "Globex", "Initech", "Hooli"]
@@ -51,7 +51,9 @@ def _app(db_path: Path, tmp_path: Path) -> JobCockpitApp:
     )
 
 
-def test_cmd_click_and_shift_click_multiselect(db_path, tmp_path, opened):
+def test_cmd_click_and_shift_click_multiselect(db_path, tmp_path, opened, monkeypatch):
+    monkeypatch.setattr(tui, "ALT_CLICK_SELECTS_RANGE", False)
+
     async def drive() -> None:
         app = _app(db_path, tmp_path)
         async with app.run_test() as pilot:
@@ -157,5 +159,36 @@ def test_shift_arrow_keys_select_range(db_path, tmp_path):
             await pilot.press("escape")
             await pilot.pause()
             assert app.marked == set()
+
+    asyncio.run(drive())
+
+
+def test_ctrl_click_keeps_the_starting_row_and_o_opens_the_selection(db_path, tmp_path, opened):
+    async def drive() -> None:
+        app = _app(db_path, tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.click(CockpitTable, offset=(5, 2))  # plain click row 1
+            await pilot.click(CockpitTable, offset=(5, 4), control=True)  # add row 3
+            await pilot.pause()
+            assert app.marked == {app.rows[1]["dedup_key"], app.rows[3]["dedup_key"]}
+            expected = [app._apply_target(app.rows[i]) for i in (1, 3)]
+
+            await pilot.press("o")
+            await pilot.pause()
+            assert [url for url, _ in opened] == expected
+
+    asyncio.run(drive())
+
+
+def test_alt_click_selects_a_range_where_the_terminal_keeps_shift_click(db_path, tmp_path, monkeypatch):
+    monkeypatch.setattr(tui, "ALT_CLICK_SELECTS_RANGE", True)
+
+    async def drive() -> None:
+        app = _app(db_path, tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.click(CockpitTable, offset=(5, 2))
+            await pilot.click(CockpitTable, offset=(5, 4), meta=True)  # terminals report Alt as meta
+            await pilot.pause()
+            assert app.marked == {r["dedup_key"] for r in app.rows[1:4]}
 
     asyncio.run(drive())

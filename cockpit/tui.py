@@ -313,6 +313,10 @@ class FunnelModal(ModalScreen[None]):
         self.dismiss(None)
 
 
+# Windows Terminal keeps Shift-click for its own text selection, so Alt-click (reported as meta) ranges there.
+ALT_CLICK_SELECTS_RANGE = sys.platform == "win32"
+
+
 class CockpitTable(DataTable):
     DEFAULT_CSS = """
     CockpitTable > .datatable--cursor {
@@ -385,19 +389,20 @@ class CockpitTable(DataTable):
         super()._post_selected_message()
 
     async def _on_click(self, event: events.Click) -> None:
-        """Handle Cmd/Ctrl-click toggle, Shift-click range select, and plain click anchor reset."""
+        """Handle Cmd/Ctrl-click toggle, Shift-click (Alt-click on Windows) range, and plain click anchor reset."""
         meta = event.style.meta
         if "row" in meta and "column" in meta:
             row_index = meta["row"]
             column_index = meta["column"]
             if row_index >= 0 and self.show_cursor and self.cursor_type != "none":
-                if event.meta or event.ctrl or event.shift:
+                shift = event.shift or (event.meta and ALT_CLICK_SELECTS_RANGE)
+                if event.meta or event.ctrl or shift:
                     # Suppress DataTable._on_click's RowSelected (runs after us in MRO) when we move cursor_coordinate.
                     self._suppress_click_select = True
                     self.call_later(setattr, self, "_suppress_click_select", False)
                     if hasattr(self.app, "_handle_row_click_select"):
                         self.app._handle_row_click_select(
-                            row_index, shift=event.shift, toggle=bool(event.meta or event.ctrl)
+                            row_index, shift=shift, toggle=bool(event.ctrl or (event.meta and not shift))
                         )
                     self.cursor_coordinate = Coordinate(row_index, column_index)
                     self._scroll_cursor_into_view(animate=True)
@@ -869,6 +874,9 @@ class JobCockpitApp(App[None]):
             self._selection_anchor = anchor
             self._select_range(anchor, row_index, clear=not toggle)
         elif toggle:
+            cursor = self.query_one(CockpitTable).cursor_row
+            if not self.marked and row_index != cursor:
+                self.marked = {self.rows[cursor]["dedup_key"]}  # as in a file manager, the current row stays selected
             key = self.rows[row_index]["dedup_key"]
             self.marked ^= {key}
             self._selection_anchor = row_index
