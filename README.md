@@ -254,6 +254,25 @@ cd career-pipeline
 
 ---
 
+### Cockpit only, without the scrapers (Windows)
+
+```powershell
+git clone https://github.com/ne1cc/career-pipeline.git
+cd career-pipeline
+./install-tui.ps1        # PowerShell 7; flags: -NoBrowser, -NoShortcut
+```
+
+This installs the TUI, ingest and dossier commands into `.venv`, adds `cockpit.cmd` to `~/.local/bin` (or beside an older `cockpit` already on your PATH), and puts a **Cockpit Inbox** shortcut on your desktop.
+
+1. Drag scraped `.xlsx`, `.xls` or `.csv` files onto **Cockpit Inbox** (`data/inbox/`).
+2. Run `cockpit ingest --inbox` (`--sheet all` reads every sheet, not only `Action Items`).
+3. Run `cockpit`.
+
+Files stay in the inbox after ingest. Ingesting them again adds no duplicate jobs.
+The scraper commands (`run`, `pipeline`, `retry`) and the macOS-only ones (`install-agent`, `keychain-setup`) do not work in this install.
+
+---
+
 ## 2. Personalize With Your Resumes & Profile (`cockpit onboard`)
 
 Bring your own `.pdf`, `.docx`, or `.md` resumes and configure your target roles, locations, and compensation floor:

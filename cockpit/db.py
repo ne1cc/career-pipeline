@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -57,7 +58,7 @@ def resolve_db_path(given: Path | str | None = None) -> Path:
 
 
 DB_PATH = resolve_db_path()
-TMUX_CACHE = Path("/tmp/jobcockpit_tmux.cache")
+TMUX_CACHE = Path(tempfile.gettempdir() if os.name == "nt" else "/tmp") / "jobcockpit_tmux.cache"
 DAILY_GOAL = 15
 PACIFIC = ZoneInfo("America/Los_Angeles")
 # Every state that means the employer responded favourably, in pipeline order.
@@ -184,7 +185,8 @@ def connect(path: Path | None = None) -> duckdb.DuckDBPyConnection:
             con = duckdb.connect(str(path))
             break
         except duckdb.IOException as e:
-            if "lock" not in str(e).lower() or attempt == LOCK_RETRIES:
+            busy = any(s in str(e).lower() for s in ("lock", "used by another process"))
+            if not busy or attempt == LOCK_RETRIES:
                 raise
             time.sleep(LOCK_WAIT_S)
     con.execute(SCHEMA)
