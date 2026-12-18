@@ -243,6 +243,14 @@ class CockpitTable(DataTable):
             col.width = new_width
             self.refresh(layout=True)
 
+    def invalidate_render_cache(self) -> None:
+        """Flush row, cell, and line caches so row-style changes (visual/marks) repaint on the next frame."""
+        self._row_render_cache.clear()
+        self._cell_render_cache.clear()
+        self._line_cache.clear()
+        self._update_count += 1
+        self.refresh()
+
     def _get_row_style(self, row_index: int, base_style: Style) -> Style:
         style = super()._get_row_style(row_index, base_style)
         if 0 <= row_index < len(self.ordered_rows):

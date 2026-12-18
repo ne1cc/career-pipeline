@@ -609,8 +609,7 @@ class JobCockpitApp(App[None]):
                 if key in table.skipped_row_keys:
                     cell = Text(cell, style="dim")
                 table.update_cell(key, "score", cell)
-        table._cell_render_cache.clear()
-        table.refresh()
+        table.invalidate_render_cache()
         self._render_score(self._last_dossier_counts)
 
     def _select_range(self, start_row: int, end_row: int, *, clear: bool = True) -> None:

@@ -119,16 +119,30 @@ def test_esc_and_ctrl_g_clear_visual_even_when_detail_focused_and_modals_still_c
         )
         app._kick_intel = lambda: None
         async with app.run_test(size=(160, 40)) as pilot:
-            # 1. Enter visual mode, move focus to #detail-pane, press Esc -> still clears selection.
+            # 1. Enter visual mode, render table to populate DataTable._row_render_cache, move focus to #detail-pane,
+            #    then press Esc -> selection clears AND every rendered row drops dark_blue immediately.
+            from textual.geometry import Region
+
+            table = app.query_one(tui.CockpitTable)
             await pilot.press("V", "j", "j")
             await pilot.pause()
             assert app._visual_mode is True and len(app.marked) == 3
+            def _is_marked_bg(seg) -> bool:
+                bg = seg.style.bgcolor if seg.style else None
+                return bg is not None and (bg.name in ("dark_blue", "#000087") or bg.number == 18 or bg.triplet == (0, 0, 135))
+
+            # Force full row render cache population while rows 0..2 are marked.
+            marked_lines = table.render_lines(Region(0, 0, table.size.width, table.size.height))
+            assert any(_is_marked_bg(seg) for seg in marked_lines[1])
 
             app.query_one("#detail-pane").focus()
             await pilot.pause()
             await pilot.press("escape")
             await pilot.pause()
             assert app._visual_mode is False and app.marked == set()
+            cleared_lines = table.render_lines(Region(0, 0, table.size.width, table.size.height))
+            for line in cleared_lines[1:4]:
+                assert all(not _is_marked_bg(seg) for seg in line if seg.text)
 
             # 2. Ctrl+G also clears visual selection immediately (useful inside tmux).
             app.query_one(tui.CockpitTable).focus()
