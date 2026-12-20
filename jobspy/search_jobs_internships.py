@@ -59,6 +59,21 @@ SIMPLIFY_JSON_URL = (
 JOBRIGHT_README_URL = (
     "https://raw.githubusercontent.com/jobright-ai/2026-Data-Analysis-Internship/master/README.md"
 )
+JOBRIGHT_README_URLS = [
+    ("Data Analysis", JOBRIGHT_README_URL),
+    (
+        "Software Engineer",
+        "https://raw.githubusercontent.com/jobright-ai/2026-Software-Engineer-Internship/master/README.md",
+    ),
+    (
+        "Business Analyst",
+        "https://raw.githubusercontent.com/jobright-ai/2026-Business-Analyst-Internship/master/README.md",
+    ),
+    (
+        "Product Management",
+        "https://raw.githubusercontent.com/jobright-ai/2026-Product-Management-Internship/master/README.md",
+    ),
+]
 
 
 def flush_jobs_to_csv(jobs_list: list[pd.DataFrame], output_path: Path) -> int:
@@ -203,21 +218,23 @@ def scrape_curated_lists(smoke_test: bool = False) -> list[pd.DataFrame]:
     except Exception as e:
         print(f"failed: {e}")
 
-    # 2. Jobright Data Analysis Internships
-    print("  > Fetching Jobright Data Analysis README...", end=" ", flush=True)
-    try:
-        resp = session.get(JOBRIGHT_README_URL, headers=headers, timeout=30)
-        if resp.status_code == 200:
-            jobright_df = parse_jobright(resp.text)
-            if not jobright_df.empty:
-                collected.append(jobright_df)
-                print(f"parsed {len(jobright_df)} postings.")
+    # 2. Jobright Internship READMEs (Data Analysis, SWE, BA, PM)
+    feeds = JOBRIGHT_README_URLS[:1] if smoke_test else JOBRIGHT_README_URLS
+    for label, url in feeds:
+        print(f"  > Fetching Jobright {label} Internship README...", end=" ", flush=True)
+        try:
+            resp = session.get(url, headers=headers, timeout=30)
+            if resp.status_code == 200:
+                jobright_df = parse_jobright(resp.text)
+                if not jobright_df.empty:
+                    collected.append(jobright_df)
+                    print(f"parsed {len(jobright_df)} postings.")
+                else:
+                    print("0 postings parsed.")
             else:
-                print("0 postings parsed.")
-        else:
-            print(f"HTTP {resp.status_code}")
-    except Exception as e:
-        print(f"failed: {e}")
+                print(f"HTTP {resp.status_code}")
+        except Exception as e:
+            print(f"failed: {e}")
 
     return collected
 

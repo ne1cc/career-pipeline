@@ -431,3 +431,45 @@ def test_verify_open_respects_limit(db_path, monkeypatch):
     _seed_for_verify(db_path)
     _, seen = _run_verify(monkeypatch, db_path, "--limit", "2")
     assert len(seen) == 2
+
+
+def test_scrape_curated_lists_aggregates_jobright_feeds(monkeypatch):
+    from jobspy import search_jobs_internships as sji
+
+    labels = {label for label, _url in sji.JOBRIGHT_README_URLS}
+    assert {"Data Analysis", "Software Engineer", "Business Analyst", "Product Management"} <= labels
+
+    requested_urls: list[str] = []
+
+    class FakeResp:
+        status_code = 200
+
+        def __init__(self, url: str):
+            self._url = url
+            self.text = "# README"
+
+        def json(self):
+            return []
+
+    def fake_get(self, url: str, headers=None, timeout=30):
+        requested_urls.append(url)
+        return FakeResp(url)
+
+    def fake_parse_jobright(text: str) -> pd.DataFrame:
+        return pd.DataFrame([
+            {
+                "site": "jobright",
+                "title": f"Intern {len(requested_urls)}",
+                "company": "Acme",
+                "job_url": f"https://example.com/{len(requested_urls)}",
+            }
+        ])
+
+    monkeypatch.setattr(requests.Session, "get", fake_get)
+    monkeypatch.setattr(sji, "parse_jobright", fake_parse_jobright)
+    monkeypatch.setattr(sji, "parse_simplify", lambda listings: pd.DataFrame())
+
+    frames = sji.scrape_curated_lists(smoke_test=False)
+    assert len(frames) == len(sji.JOBRIGHT_README_URLS)
+    for _label, url in sji.JOBRIGHT_README_URLS:
+        assert url in requested_urls
