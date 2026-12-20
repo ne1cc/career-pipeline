@@ -208,8 +208,81 @@ def flush_jobs_to_csv(jobs_list: list[pd.DataFrame], output_path: Path) -> int:
     return len(combined)
 
 
+_MSBA_OUTPUT_NAMES = {"seattle_msba_jobs.csv", "west_coast_msba_jobs.csv"}
+_WEST_METRO_RE = re.compile(
+    r"seattle|bellevue|redmond|kirkland|san francisco|bay area|oakland|san jose|"
+    r"palo alto|mountain view|los angeles|santa monica|irvine|san diego|portland|"
+    r"phoenix|scottsdale|denver|boulder|austin|\b(?:wa|ca|or|az|co|tx)\b",
+    re.IGNORECASE,
+)
+
+
+def derive_from_shared_results(shared_dir: Path) -> pd.DataFrame:
+    """Filter West Coast MSBA-eligible roles from fresh upstream daily CSVs.
+
+    Contract:
+    - Reads non-empty `*.csv` files in `shared_dir` excluding MSBA outputs.
+    - Scopes rows to the 7 West Coast target metros/states, deduplicates by `job_url`,
+      and applies `filter_msba_dataframe`.
+    - Returns an empty DataFrame when no upstream CSVs or matching rows exist.
+    Limits: LinkedIn rows scraped without inline descriptions match via title fallback
+    until post-ingest enrichment fills `description` in DuckDB.
+    """
+    frames: list[pd.DataFrame] = []
+    for csv_path in sorted(shared_dir.glob("*.csv")):
+        if csv_path.name in _MSBA_OUTPUT_NAMES:
+            continue
+        try:
+            df = pd.read_csv(csv_path, low_memory=False)
+        except Exception:
+            continue
+        if df.empty:
+            continue
+        loc_series = (
+            df["location"].fillna("").astype(str)
+            if "location" in df.columns
+            else pd.Series("", index=df.index)
+        )
+        city_series = (
+            df["search_city"].fillna("").astype(str)
+            if "search_city" in df.columns
+            else pd.Series("", index=df.index)
+        )
+        in_region = loc_series.str.contains(_WEST_METRO_RE, na=False) | city_series.str.contains(
+            _WEST_METRO_RE, na=False
+        )
+        scoped = df[in_region]
+        if not scoped.empty:
+            frames.append(scoped)
+
+    if not frames:
+        return pd.DataFrame()
+
+    combined = pd.concat(frames, ignore_index=True)
+    if "job_url" in combined.columns:
+        combined.drop_duplicates(subset=["job_url"], keep="first", inplace=True)
+    return filter_msba_dataframe(combined)
+
+
 if __name__ == "__main__":
     output_path = OUTPUT_DIR / "west_coast_msba_jobs.csv"
+    shared_dir_env = os.environ.get("JOBSPY_SHARED_RESULTS_DIR")
+    if shared_dir_env and Path(shared_dir_env).is_dir():
+        shared_dir = Path(shared_dir_env)
+        upstream_csvs = [
+            p for p in sorted(shared_dir.glob("*.csv")) if p.name not in _MSBA_OUTPUT_NAMES
+        ]
+        if upstream_csvs:
+            print(f"Deriving West Coast MSBA jobs from {len(upstream_csvs)} shared CSVs in {shared_dir}...")
+            derived = derive_from_shared_results(shared_dir)
+            if not derived.empty:
+                total_unique = flush_jobs_to_csv([derived], output_path)
+                print(f"Total unique West Coast MSBA jobs (derived): {total_unique}")
+                print(f"Saved results to {output_path}")
+            else:
+                print("No derived West Coast MSBA jobs matched criteria.")
+            raise SystemExit(0)
+
     all_jobs_list = []
     had_errors = False
 
@@ -227,14 +300,13 @@ if __name__ == "__main__":
                     site_name=[
                         "indeed",
                         "linkedin",
-                        "google",
                     ],
                     search_term=term,
                     location=loc,
                     country_indeed="USA",
-                    results_wanted=100,
+                    results_wanted=75,
                     hours_old=48,
-                    linkedin_fetch_description=True,
+                    linkedin_fetch_description=False,
                 )
 
                 if jobs is not None and jobs.attrs.get("scrape_errors"):

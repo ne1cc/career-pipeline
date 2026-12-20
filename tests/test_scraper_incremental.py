@@ -71,3 +71,57 @@ def test_msba_filter_and_flush(tmp_path: Path):
     count = flush_msba([filtered], out)
     assert count == 1
     assert out.is_file()
+
+
+def test_derive_msba_from_shared_results(tmp_path: Path):
+    from jobspy.search_jobs_msba_west import derive_from_shared_results as derive_west
+    from jobspy.search_jobs_seattle_msba import derive_from_shared_results as derive_seattle
+
+    upstream = pd.DataFrame([
+        {
+            "title": "Data Analyst",
+            "location": "Seattle, WA",
+            "description": "",
+            "job_url": "https://example.com/sea1",
+            "date_posted": None,
+        },
+        {
+            "title": "Business Analyst",
+            "location": "San Francisco, CA",
+            "description": "",
+            "job_url": "https://example.com/sf1",
+            "date_posted": None,
+        },
+        {
+            "title": "Data Analyst",
+            "location": "Miami, FL",
+            "description": "",
+            "job_url": "https://example.com/mia1",
+            "date_posted": None,
+        },
+        {
+            "title": "Senior Data Analyst",
+            "location": "Seattle, WA",
+            "description": "",
+            "job_url": "https://example.com/sea_sr",
+            "date_posted": None,
+        },
+    ])
+    upstream.to_csv(tmp_path / "seattle_jobs.csv", index=False)
+
+    # Pre-existing MSBA CSV must be ignored as an input source
+    stale_msba = pd.DataFrame([
+        {
+            "title": "Data Analyst",
+            "location": "Seattle, WA",
+            "description": "",
+            "job_url": "https://example.com/stale",
+            "date_posted": None,
+        }
+    ])
+    stale_msba.to_csv(tmp_path / "seattle_msba_jobs.csv", index=False)
+
+    seattle_df = derive_seattle(tmp_path)
+    west_df = derive_west(tmp_path)
+    assert seattle_df["job_url"].tolist() == ["https://example.com/sea1"]
+    assert set(west_df["job_url"].tolist()) == {"https://example.com/sea1", "https://example.com/sf1"}

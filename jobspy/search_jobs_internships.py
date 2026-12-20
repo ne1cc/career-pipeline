@@ -106,14 +106,13 @@ def scrape_jobspy_boards(
             try:
                 results_wanted = 15 if smoke_test else 100
                 jobs = scrape_jobs(
-                    site_name=["indeed", "linkedin", "google"],
+                    site_name=["indeed", "linkedin"],
                     search_term=term,
                     location=loc,
-                    google_search_term=f"{term} jobs near {loc}",
                     country_indeed="USA",
                     results_wanted=results_wanted,
                     job_type="internship",
-                    linkedin_fetch_description=True,
+                    linkedin_fetch_description=False,
                 )
                 if not jobs.empty:
                     jobs["search_keyword"] = term
@@ -134,9 +133,27 @@ def scrape_jobspy_boards(
 
 
 def scrape_ats_internships(smoke_test: bool = False) -> list[pd.DataFrame]:
-    """Scrape direct ATS boards for target companies and filter for internship titles."""
+    """Filter internships from shared ATS CSV when available, else scrape live ATS boards."""
     print(f"\n[2/3] Scraping target company ATS boards for internships...")
     collected: list[pd.DataFrame] = []
+
+    shared_dir = os.environ.get("JOBSPY_SHARED_RESULTS_DIR")
+    if shared_dir and not smoke_test:
+        shared_ats = Path(shared_dir) / "ats_direct_jobs.csv"
+        if shared_ats.is_file() and shared_ats.stat().st_size > 0:
+            try:
+                ats_df = pd.read_csv(shared_ats, low_memory=False)
+                if not ats_df.empty and "title" in ats_df.columns:
+                    mask = ats_df["title"].fillna("").astype(str).str.contains(INTERN_TITLE_PATTERN, na=False)
+                    intern_df = ats_df[mask].copy()
+                    if not intern_df.empty:
+                        collected.append(intern_df)
+                    print(
+                        f"Reused {len(intern_df)} matching internship roles from shared {shared_ats.name}."
+                    )
+                    return collected
+            except Exception as e:
+                print(f"Could not read shared {shared_ats.name} ({e}); falling back to live ATS scrape.")
 
     try:
         from jobspy import search_jobs_ats
