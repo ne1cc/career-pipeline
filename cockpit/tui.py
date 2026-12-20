@@ -1698,8 +1698,53 @@ class JobCockpitApp(App[None]):
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         return Path.home() / "Downloads" / f"cockpit_{slug}_{stamp}.xlsx"
 
+    def _export_report_generator(self) -> Callable[[str, str], str]:
+        if self.generate is not None:
+            return self.generate
+        # 1. Primary ([export_report] provider/model), then fallback; skip providers that can't start.
+        cfg = self.rules.get("export_report", {})
+        clients = []
+        for provider, model in (
+            (cfg.get("provider"), cfg.get("model")),
+            (cfg.get("fallback_provider"), cfg.get("fallback_model")),
+        ):
+            if provider is None and model is None and clients:
+                continue
+            try:
+                client = intel.create_llm_client(
+                    provider=provider,
+                    model_name=model,
+                    agy_task=exporters.EXPORT_REPORT_AGY_TASK,
+                )
+            except intel.IntelUnavailable:
+                continue
+            clients.append((f"{provider or 'default'} {model or ''}".strip(), client))
+
+        def fell_back(old: str, new: str, err: Exception) -> None:
+            self.call_from_thread(
+                self.notify,
+                f"Export report: {old} failed ({err}); using {new}",
+                severity="warning",
+                timeout=8,
+            )
+
+        return intel.fallback_chain(clients, fell_back)
+
+    def _export_report_worker(self, xlsx_path: Path) -> None:
+        try:
+            gen = self._export_report_generator()
+            report_path = exporters.generate_export_strategy_report(
+                xlsx_path,
+                gen,
+                career_ops_root=self.career_ops_root,
+            )
+        except Exception as exc:  # noqa: BLE001 - surface LLM/parse failures via toast
+            self.call_from_thread(self.notify, f"Strategy report failed: {exc}", severity="error", timeout=10)
+            return
+        self.call_from_thread(self.notify, f"Strategy report saved to {report_path.name}", timeout=8)
+
     def action_export_xlsx(self) -> None:
-        """Export marked jobs (or the entire current filtered list) to a formatted `.xlsx` workbook."""
+        """Export marked jobs (or the entire current filtered list) to `.xlsx` and generate a strategy `.md` report."""
         rows_to_export = self._targets() if self.marked else list(self.rows)
         if not rows_to_export:
             self.notify("No jobs in current view to export.", severity="warning")
@@ -1715,7 +1760,14 @@ class JobCockpitApp(App[None]):
             except Exception as exc:
                 self.notify(f"Export failed: {exc}", severity="error")
                 return
-            self.notify(f"Exported {len(rows_to_export)} {scope} jobs to {out.name}")
+            self.notify(f"Exported {len(rows_to_export)} {scope} jobs to {out.name}; generating strategy report…")
+            self.run_worker(
+                lambda: self._export_report_worker(out),
+                thread=True,
+                group="export_report",
+                exclusive=False,
+                exit_on_error=False,
+            )
 
         self.push_screen(
             NoteModal(f"Export {len(rows_to_export)} {scope} jobs to .xlsx", initial_value=default_path),
