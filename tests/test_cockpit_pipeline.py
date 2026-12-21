@@ -1024,6 +1024,9 @@ def test_relevance_gate_and_disqualifiers():
     swe_iii = score_job("Software Engineer III", "python and docker", rules, location="Seattle, WA")
     assert swe_iii.score < 10.0
 
+    swe_ii = score_job("Software Engineer II", "python and docker", rules, location="Seattle, WA")
+    assert swe_ii.score < 10.0
+
     phd_role = score_job("AI Research Scientist (PhD)", "python", rules, location="Seattle, WA")
     assert phd_role.score < 10.0
 
@@ -1668,13 +1671,24 @@ def test_action_rerun_intel_preserves_table_scroll_and_cursor(db_path, tmp_path)
     df = frame(*rows)
     with db.session(db_path) as con:
         db.upsert_jobspy_frame(con, df)
-        con.execute("UPDATE jobs_master SET priority_score = 30.0")
+        # Distinct scores keep tie order deterministic on SAVED after UPDATE.
+        con.execute(
+            """UPDATE jobs_master
+               SET priority_score = 100.0 - CAST(replace(company, 'Company ', '') AS DOUBLE),
+                   is_saved = TRUE,
+                   saved_at = CURRENT_TIMESTAMP"""
+        )
 
     fake = FakeGemini()
 
     async def drive() -> None:
+        from cockpit.tui import TABS
+
         app = _app(db_path, tmp_path, fake=fake)
         async with app.run_test(size=(100, 30)) as pilot:
+            app.tab_idx = TABS.index("SAVED")
+            app._reload()
+            await pilot.pause()
             table = app.query_one("CockpitTable")
             for _ in range(25):
                 await pilot.press("j")
@@ -1683,7 +1697,9 @@ def test_action_rerun_intel_preserves_table_scroll_and_cursor(db_path, tmp_path)
             await pilot.pause()
             assert table.cursor_row == 25 and table.scroll_y == 15
 
-            # Re-evaluate with 'I': view must not reframe or force row to bottom
+            # Re-evaluate with 'I' while queued (pause background worker so FakeGemini doesn't
+            # immediately finish and re-sort by fit_score): view must not reframe or move cursor.
+            app._kick_intel = lambda: None  # type: ignore[method-assign]
             await pilot.press("I")
             await pilot.pause()
             assert table.cursor_row == 25
@@ -1837,15 +1853,20 @@ def test_action_rerun_intel_preserves_jd_scroll(db_path, tmp_path):
     df = frame(*rows)
     with db.session(db_path) as con:
         db.upsert_jobspy_frame(con, df)
-        con.execute("UPDATE jobs_master SET priority_score = 30.0")
+        # Re-evaluating a saved job keeps it in place on the current tab.
+        con.execute("UPDATE jobs_master SET priority_score = 30.0, is_saved = TRUE, saved_at = CURRENT_TIMESTAMP")
 
     fake = FakeGemini()
 
     async def drive() -> None:
         from textual.containers import VerticalScroll
+        from cockpit.tui import TABS
 
         app = _app(db_path, tmp_path, fake=fake)
         async with app.run_test(size=(100, 30)) as pilot:
+            app.tab_idx = TABS.index("SAVED")
+            app._reload()
+            await pilot.pause()
             table = app.query_one("CockpitTable")
             pane = app.query_one("#detail-pane", VerticalScroll)
 
@@ -1907,25 +1928,144 @@ def test_dossier_counts_split_first_run_from_regeneration(db_path, career_ops, t
     assert seen == [{**zero, "dossiers_regenerating": 1}, zero]
 
 
-def test_title_bar_shows_dossier_counter(db_path, tmp_path):
+def test_title_bar_shows_dossier_counter(db_path, tmp_path, monkeypatch):
+    from cockpit import macos
+
+    opened: list[str] = []
+    monkeypatch.setattr(macos, "open_markdown", lambda path, background=True: opened.append(str(path)))
+    dossier_md = tmp_path / "05_interview_dossier.md"
+    dossier_md.write_text("# Dossier\n", encoding="utf-8")
+
     with db.session(db_path) as con:
         db.upsert_jobspy_frame(con, frame({}))
 
     async def drive() -> None:
         app = _app(db_path, tmp_path)
         async with app.run_test() as pilot:
-            score = app.query_one("#score", Static)
-            text = str(score.content)
-            assert "Dossiers: idle" in text and text.index("q:none") < text.index("Dossiers")
+            assert "running" not in str(app.query_one("#dossier-badge", Static).content)
+            assert "Dossiers:" not in str(app.query_one("#score", Static).content)
 
             # Simulate another process starting a first-time dossier; the poll must pick it up.
             with db.session(db_path) as con:
-                con.execute("UPDATE jobs_master SET is_saved = TRUE, intel_status = 'running'")
+                con.execute(
+                    "UPDATE jobs_master SET is_saved = TRUE, intel_status = 'running', intel_path = ?",
+                    [str(dossier_md)],
+                )
             app._poll_dossiers()
             await app.workers.wait_for_complete()
             await pilot.pause()
-            text = str(score.content)
-            assert "1 generating" in text and "regenerating" not in text and "queued" not in text
+            assert "1 running" in str(app.query_one("#dossier-badge", Static).content)
+            assert "Dossiers:" not in str(app.query_one("#score", Static).content)
+
+            # Once the external process finishes the dossier, the poll opens it once in One Markdown.
+            with db.session(db_path) as con:
+                con.execute("UPDATE jobs_master SET intel_status = 'done'")
+            app._poll_dossiers()
+            await app.workers.wait_for_complete()
+            app._poll_dossiers()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert opened == [str(dossier_md)]
+            assert "running" not in str(app.query_one("#dossier-badge", Static).content)
+
+    asyncio.run(drive())
+
+
+def test_rerun_intel_saves_unsaved_job_and_updates_counter(db_path, tmp_path):
+    with db.session(db_path) as con:
+        db.upsert_jobspy_frame(con, frame({"company": "UnsavedCo"}))
+
+    async def drive() -> None:
+        app = _app(db_path, tmp_path)
+        async with app.run_test() as pilot:
+            # Ensure the job is unsaved first.
+            with db.session(db_path) as con:
+                row = con.execute("SELECT is_saved, intel_status FROM jobs_master").fetchone()
+                assert not row[0]
+
+            # Press `I` (rerun intel) on the unsaved job.
+            app.action_rerun_intel()
+            await pilot.pause()
+
+            with db.session(db_path) as con:
+                row = con.execute("SELECT is_saved, intel_status, intel_error FROM jobs_master").fetchone()
+                assert row == (True, "pending", None)
+                counts = db.dossier_counts(con)
+                assert counts["dossiers_pending"] == 1
+            assert "Dossiers:" not in str(app.query_one("#score", Static).content)
+
+    asyncio.run(drive())
+
+
+def test_fetch_dossier_runs_orders_by_status_then_recency(db_path):
+    rows = [
+        {"company": "DoneCo", "job_url": "https://l/done"},
+        {"company": "FailCo", "job_url": "https://l/fail"},
+        {"company": "PendCo", "job_url": "https://l/pend"},
+        {"company": "RunCo", "job_url": "https://l/run"},
+        {"company": "UnsavedCo", "job_url": "https://l/unsaved"},
+    ]
+    with db.session(db_path) as con:
+        db.upsert_jobspy_frame(con, frame(*rows))
+        con.execute("UPDATE jobs_master SET is_saved = TRUE, intel_status = 'done' WHERE company = 'DoneCo'")
+        con.execute("UPDATE jobs_master SET is_saved = TRUE, intel_status = 'failed', intel_error = 'boom' WHERE company = 'FailCo'")
+        con.execute("UPDATE jobs_master SET is_saved = TRUE, intel_status = 'pending' WHERE company = 'PendCo'")
+        con.execute("UPDATE jobs_master SET is_saved = TRUE, intel_status = 'running' WHERE company = 'RunCo'")
+        con.execute("UPDATE jobs_master SET is_saved = FALSE, intel_status = 'pending' WHERE company = 'UnsavedCo'")
+        runs = db.fetch_dossier_runs(con)
+
+    assert [r["company"] for r in runs] == ["RunCo", "PendCo", "FailCo", "DoneCo"]
+
+
+def test_dossier_badge_click_opens_modal_and_actions(db_path, tmp_path, monkeypatch):
+    from cockpit import macos
+    from cockpit.tui import DossierRunsModal
+
+    opened: list[str] = []
+    monkeypatch.setattr(macos, "open_markdown", lambda path, background=True: opened.append(str(path)))
+    dossier_md = tmp_path / "05_interview_dossier.md"
+    dossier_md.write_text("# Done\n", encoding="utf-8")
+
+    rows = [
+        {"company": "FailCo", "job_url": "https://l/fail"},
+        {"company": "DoneCo", "job_url": "https://l/done"},
+    ]
+    with db.session(db_path) as con:
+        db.upsert_jobspy_frame(con, frame(*rows))
+        con.execute(
+            "UPDATE jobs_master SET is_saved = TRUE, intel_status = 'failed', intel_error = 'model err' WHERE company = 'FailCo'"
+        )
+        con.execute(
+            "UPDATE jobs_master SET is_saved = TRUE, intel_status = 'done', intel_path = ?, fit_score = 4.2 WHERE company = 'DoneCo'",
+            [str(dossier_md)],
+        )
+
+    async def drive() -> None:
+        app = _app(db_path, tmp_path)
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.click("#dossier-badge")
+            await pilot.pause()
+            assert isinstance(app.screen, DossierRunsModal)
+
+            # Retry the first row (FailCo -> pending).
+            app._kick_intel = lambda: None  # type: ignore[method-assign]
+            await pilot.press("r")
+            await pilot.pause()
+            with db.session(db_path) as con:
+                st = con.execute("SELECT intel_status, intel_error FROM jobs_master WHERE company = 'FailCo'").fetchone()
+                assert st == ("pending", None)
+
+            # Filter cycling: all -> running -> pending -> failed -> done.
+            for _ in range(4):
+                await pilot.press("x")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert opened == [str(dossier_md)]
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, DossierRunsModal)
 
     asyncio.run(drive())
 
@@ -1941,7 +2081,7 @@ def test_tui_worker_drains_more_than_one_batch(db_path, career_ops, tmp_path):
         async with app.run_test() as pilot:
             await app.workers.wait_for_complete()
             await pilot.pause()
-            assert "Dossiers: idle" in str(app.query_one("#score", Static).content)
+            assert "running" not in str(app.query_one("#dossier-badge", Static).content)
 
     asyncio.run(drive())
     with db.session(db_path) as con:
@@ -1961,7 +2101,7 @@ def test_unsaved_pending_job_shows_dash_not_ellipsis(db_path, tmp_path):
             await pilot.pause()
             fit = app.query_one(DataTable).get_row_at(0)[0]
             assert (fit.plain if isinstance(fit, Text) else str(fit)) == "—"
-            assert "Dossiers: idle" in str(app.query_one("#score", Static).content)
+            assert "running" not in str(app.query_one("#dossier-badge", Static).content)
 
     asyncio.run(drive())
 
@@ -1983,7 +2123,7 @@ def test_custom_prompt_file_replaces_oferta_but_keeps_output_contract(career_ops
 
 def test_agy_provider_keeps_model_names_unprefixed(career_ops, monkeypatch):
     monkeypatch.delenv("LLM_MODEL", raising=False)
-    assert intel.load_context(career_ops, provider="agy").model == "gemini-4-argon-medium"
+    assert intel.load_context(career_ops, provider="agy").model == "Gemini Helium (High)"
     assert intel.load_context(career_ops, provider="agy", model="claude-opus-5-5-high").model == "claude-opus-5-5-high"
 
 

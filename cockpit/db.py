@@ -249,6 +249,48 @@ def dossier_counts(con: duckdb.DuckDBPyConnection) -> dict[str, int]:
     return {"dossiers_generating": generating, "dossiers_regenerating": regenerating, "dossiers_pending": pending}
 
 
+def fetch_dossier_runs(con: duckdb.DuckDBPyConnection, limit: int = 100) -> list[dict[str, Any]]:
+    """Return saved jobs with an intel/dossier status, active runs first.
+
+    Contract:
+    - Includes saved jobs (`is_saved = TRUE`) whose `intel_status` is in
+      `('running', 'pending', 'failed', 'done')`.
+    - Orders by lifecycle priority (`running` -> `pending` -> `failed` -> `done`),
+      then `intel_updated_at DESC NULLS LAST`, then `priority_score DESC`.
+    - Returns plain dicts ready for display in `DossierRunsModal`.
+    """
+    rows = con.execute(
+        """SELECT dedup_key, company, title, intel_status, fit_score, fit_category,
+                  intel_path, intel_error, intel_updated_at
+           FROM jobs_master
+           WHERE is_saved = TRUE
+             AND intel_status IN ('running', 'pending', 'failed', 'done')
+           ORDER BY CASE intel_status
+                        WHEN 'running' THEN 0
+                        WHEN 'pending' THEN 1
+                        WHEN 'failed' THEN 2
+                        WHEN 'done' THEN 3
+                        ELSE 4
+                    END,
+                    intel_updated_at DESC NULLS LAST,
+                    priority_score DESC
+           LIMIT ?""",
+        [limit],
+    ).fetchall()
+    cols = (
+        "dedup_key",
+        "company",
+        "title",
+        "intel_status",
+        "fit_score",
+        "fit_category",
+        "intel_path",
+        "intel_error",
+        "intel_updated_at",
+    )
+    return [dict(zip(cols, r)) for r in rows]
+
+
 def tmux_line(board: dict[str, int]) -> str:
     recent = f" (72h:{board.get('queued_72h', 0)})" if "queued_72h" in board else ""
     return (
