@@ -94,9 +94,10 @@ def scrape_jobspy_boards(
     terms: list[str],
     locations: list[str],
     smoke_test: bool = False,
+    on_batch: Any = None,
 ) -> list[pd.DataFrame]:
     """Scrape JobSpy boards (Indeed, LinkedIn, Google) for internship listings."""
-    print(f"\n[1/3] Scraping JobSpy boards ({len(locations)} locations × {len(terms)} terms)...")
+    print(f"\n[3/3] Scraping JobSpy boards ({len(locations)} locations × {len(terms)} terms)...")
     collected: list[pd.DataFrame] = []
 
     for loc in locations:
@@ -113,12 +114,14 @@ def scrape_jobspy_boards(
                     country_indeed="USA",
                     results_wanted=results_wanted,
                     job_type="internship",
-                    linkedin_fetch_description=True,
+                    linkedin_fetch_description=False,
                 )
                 if not jobs.empty:
                     jobs["search_keyword"] = term
                     jobs["search_city"] = loc
                     collected.append(jobs)
+                    if on_batch is not None:
+                        on_batch(jobs)
                     print(f"found {len(jobs)} jobs")
                 else:
                     print("found 0 jobs (WARN: zero results from query)")
@@ -135,7 +138,7 @@ def scrape_jobspy_boards(
 
 def scrape_ats_internships(smoke_test: bool = False) -> list[pd.DataFrame]:
     """Scrape direct ATS boards for target companies and filter for internship titles."""
-    print(f"\n[2/3] Scraping target company ATS boards for internships...")
+    print(f"\n[1/3] Scraping target company ATS boards for internships...")
     collected: list[pd.DataFrame] = []
 
     try:
@@ -164,7 +167,7 @@ def scrape_ats_internships(smoke_test: bool = False) -> list[pd.DataFrame]:
 
 def scrape_curated_lists(smoke_test: bool = False) -> list[pd.DataFrame]:
     """Fetch and parse curated lists (SimplifyJobs Summer 2027 and Jobright)."""
-    print(f"\n[3/3] Fetching curated internship listings...")
+    print(f"\n[2/3] Fetching curated internship listings...")
     collected: list[pd.DataFrame] = []
     session = requests.Session()
     headers = {"User-Agent": "Mozilla/5.0 (compatible; CareerPipeline/1.0)"}
@@ -218,21 +221,39 @@ def main() -> None:
     locations = DEFAULT_LOCATIONS[:1] if args.smoke_test else DEFAULT_LOCATIONS
 
     all_frames: list[pd.DataFrame] = []
+    classified_frames: list[pd.DataFrame] = []
 
-    if not args.no_jobspy:
-        all_frames.extend(scrape_jobspy_boards(terms, locations, smoke_test=args.smoke_test))
+    def record_and_flush(frames: list[pd.DataFrame]) -> int:
+        non_empty = [df for df in frames if not df.empty]
+        if not non_empty:
+            return 0
+        all_frames.extend(non_empty)
+        for df in non_empty:
+            classified = classify(df)
+            if not classified.empty:
+                classified_frames.append(classified)
+        return flush_jobs_to_csv(classified_frames, output_path)
 
+    # Run fast direct sources first so timeouts on JobSpy boards never starve them.
     if not args.no_ats:
-        all_frames.extend(scrape_ats_internships(smoke_test=args.smoke_test))
+        record_and_flush(scrape_ats_internships(smoke_test=args.smoke_test))
 
     if not args.no_curated:
-        all_frames.extend(scrape_curated_lists(smoke_test=args.smoke_test))
+        record_and_flush(scrape_curated_lists(smoke_test=args.smoke_test))
+
+    if not args.no_jobspy:
+        scrape_jobspy_boards(
+            terms,
+            locations,
+            smoke_test=args.smoke_test,
+            on_batch=lambda df: record_and_flush([df]),
+        )
 
     if not all_frames:
         print("\nNo jobs collected from any source.")
         return
 
-    combined = pd.concat([df for df in all_frames if not df.empty], ignore_index=True)
+    combined = pd.concat(all_frames, ignore_index=True)
     print(f"\nTotal raw collected rows: {len(combined):,}")
 
     classified = classify(combined)
