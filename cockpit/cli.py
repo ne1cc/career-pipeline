@@ -436,7 +436,9 @@ def _expand_inputs(
         return csvs
 
     # In interactive mode when no specific target is provided and --latest is not set:
-    should_prompt_select = select or (inputs is None and not latest and sys.stdin.isatty())
+    should_prompt_select = select or (
+        inputs is None and not latest and sys.stdin.isatty() and bool(_list_candidate_result_dirs())
+    )
     if should_prompt_select:
         selection = _interactive_fuzzy_select_dir()
         if not selection:
@@ -466,8 +468,8 @@ def _expand_inputs(
     expanded: list[Path] = []
     for p in inputs:
         # Check if the argument is a date specification (e.g. '10/27' or '2026_10_27')
-        if not p.exists() and re.match(r"^(?:\d{4}[_\-\/])?\d{1,2}[_\-\/]\d{1,2}$", str(p)):
-            expanded.extend(_expand_inputs(None, date_str=str(p), cumulative=cumulative))
+        if not p.exists() and re.match(r"^(?:\d{4}[_\-\/])?\d{1,2}[_\-\/]\d{1,2}$", p.as_posix()):
+            expanded.extend(_expand_inputs(None, date_str=p.as_posix(), cumulative=cumulative))
         elif p.is_dir():
             files = _collect_dir_inputs(p)
             if not files:
