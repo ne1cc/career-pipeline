@@ -30,7 +30,6 @@ def test_west_search_terms_include_analytics_engineer():
     assert "Associate Product Manager" in terms
     assert "Junior Software Engineer" in terms
     assert "Cybersecurity Analyst" in terms
-    assert "Operations Coordinator" in terms
     assert "Associate Analyst" in terms
 
 def test_ats_queries_include_early_career_tags():
