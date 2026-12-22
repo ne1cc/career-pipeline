@@ -18,7 +18,18 @@ def windows(monkeypatch):
     return calls
 
 
-def test_open_and_preview_use_the_windows_shell(windows, tmp_path):
+def test_links_open_in_chrome_not_in_the_app_registered_for_the_site(windows, monkeypatch):
+    launched: list[list[str]] = []
+    monkeypatch.setattr(macos, "_chrome_path", lambda: "chrome.exe")
+    monkeypatch.setattr("subprocess.Popen", lambda cmd, **kw: launched.append(cmd))
+    macos.open_url("https://www.linkedin.com/jobs/view/1")
+    macos.open_url("--not-a-url")  # never handed to Chrome, where it would be read as a flag
+    assert launched == [["chrome.exe", "https://www.linkedin.com/jobs/view/1"]]
+    assert windows == [("browser", "--not-a-url")]
+
+
+def test_open_and_preview_use_the_windows_shell(windows, monkeypatch, tmp_path):
+    monkeypatch.setattr(macos, "_chrome_path", lambda: None)  # without Chrome, the default browser
     macos.open_url("https://example.com/job", background=True)
     macos.open_file(tmp_path)
     macos.quicklook(str(tmp_path / "resume.pdf"))
