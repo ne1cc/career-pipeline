@@ -77,3 +77,61 @@ def test_python_jobs_uses_detail_timestamp_when_feed_omits_publication_date():
     )
     assert len(result) == 1
     assert result[0]["site"] == "Python.org"
+
+
+def test_parse_relative_age_handles_builtin_card_strings():
+    from datetime import timedelta
+
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    assert portals.parse_relative_age("Posted Today", now=now) == now
+    assert portals.parse_relative_age("Yesterday", now=now) == now - timedelta(days=1)
+    assert portals.parse_relative_age("2 Hours Ago", now=now) == now - timedelta(hours=2)
+    assert portals.parse_relative_age("5 Days Ago", now=now) == now - timedelta(days=5)
+    assert portals.parse_relative_age("1 Week Ago", now=now) == now - timedelta(weeks=1)
+    assert portals.parse_relative_age("No timestamp here", now=now) is None
+
+
+def test_scrape_builtin_portal_populates_posted_at(monkeypatch):
+    class FakeResp:
+        status_code = 200
+        text = """
+        <div data-id="job-card" id="job-card-42">
+          <h2>Data Analyst I</h2>
+          <a href="/job/data-analyst-i/42">Data Analyst I</a>
+          <a href="/company/acme">Acme</a>
+          <span>3 Days Ago</span>
+        </div>
+        """
+
+    monkeypatch.setattr(portals, "_get_request", lambda *a, **kw: FakeResp())
+    jobs = portals.scrape_builtin_portal("Data Analyst", is_smoke=True)
+    assert len(jobs) == 1
+    assert jobs[0]["date_posted"] != ""
+    assert jobs[0]["posted_at"] != ""
+    assert jobs[0]["site"] == "BuiltIn Seattle"
+
+
+def test_scrape_remotive_portal_strips_html_description(monkeypatch):
+    class FakeResp:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {
+                "jobs": [
+                    {
+                        "id": 99,
+                        "title": "Data Analyst",
+                        "company_name": "RemoteCo",
+                        "url": "https://remotive.com/remote-jobs/data/99",
+                        "candidate_required_location": "USA",
+                        "publication_date": "2026-12-19T10:00:00",
+                        "description": "<p>Build <strong>SQL</strong> &amp; Python dashboards.</p>",
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(portals, "_get_request", lambda *a, **kw: FakeResp())
+    jobs = portals.scrape_remotive_portal("Data Analyst", is_smoke=True)
+    assert len(jobs) == 1
+    assert jobs[0]["description"] == "Build SQL & Python dashboards."

@@ -118,6 +118,30 @@ _BASE_SEARCH_TERMS = [
 DEFAULT_SEARCH_TERMS = merge_terms(_BASE_SEARCH_TERMS, PIVOT_AND_STEPPING_STONE_TERMS)
 SEARCH_TERMS = DEFAULT_SEARCH_TERMS
 
+# Bounded term list for BuiltIn HTML pages (20 terms × 2 boards = 40 requests).
+BUILTIN_SEARCH_TERMS = [
+    "Data Analyst",
+    "Business Analyst",
+    "Data Scientist",
+    "Analytics Engineer",
+    "Data Engineer",
+    "Business Intelligence Analyst",
+    "Product Analyst",
+    "Financial Analyst",
+    "Operations Analyst",
+    "Software Engineer",
+    "Junior Software Engineer",
+    "Backend Engineer",
+    "Full Stack Engineer",
+    "Platform Engineer",
+    "AI Engineer",
+    "Security Engineer",
+    "Associate Product Manager",
+    "Solutions Engineer",
+    "Technical Support Engineer",
+    "QA Engineer",
+]
+
 # Compiled regex pattern for title matching across broad feeds
 ROLE_REGEX = re.compile(
     r"\b(?:"
@@ -191,6 +215,44 @@ def parse_posted_at(value) -> datetime | None:
             return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
         except (TypeError, ValueError, OverflowError):
             return None
+
+
+def parse_relative_age(text: str, now: datetime | None = None) -> datetime | None:
+    """Parse relative card ages like '5 Days Ago' into a UTC datetime, or None."""
+    if not text:
+        return None
+    base = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
+    lower = text.lower()
+    if re.search(r"\b(?:today|just posted|moments?\s+ago)\b", lower):
+        return base
+    if re.search(r"\byesterday\b", lower):
+        return base - timedelta(days=1)
+    m = re.search(r"\b(\d+)\+?\s*(minute|hour|day|week|month)s?\s+ago\b", lower)
+    if not m:
+        return None
+    amount = int(m.group(1))
+    unit = m.group(2)
+    if unit == "minute":
+        return base - timedelta(minutes=amount)
+    if unit == "hour":
+        return base - timedelta(hours=amount)
+    if unit == "day":
+        return base - timedelta(days=amount)
+    if unit == "week":
+        return base - timedelta(weeks=amount)
+    if unit == "month":
+        return base - timedelta(days=amount * 30)
+    return None
+
+
+def _strip_html_description(raw) -> str:
+    """Convert HTML job descriptions to clean single-line/spaced plain text."""
+    if not raw:
+        return ""
+    text = html.unescape(str(raw))
+    if "<" in text and ">" in text:
+        return BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
+    return text.strip()
 
 
 def is_target_location(location: str, is_remote: bool = False) -> bool:
@@ -487,7 +549,9 @@ def scrape_builtin_portal(term: str, is_smoke: bool = False) -> list[dict]:
                             description = desc
                             break
 
-                date_posted = ""
+                posted_dt = parse_relative_age(card_text)
+                date_posted = posted_dt.strftime("%Y-%m-%d") if posted_dt else ""
+                posted_at_iso = posted_dt.isoformat() if posted_dt else ""
                 job_id = card.get("id", "").replace("job-card-", "") or job_url
 
                 jobs.append({
@@ -499,7 +563,7 @@ def scrape_builtin_portal(term: str, is_smoke: bool = False) -> list[dict]:
                     "company": company or "BuiltIn Employer",
                     "location": loc,
                     "date_posted": date_posted,
-                    "posted_at": "",
+                    "posted_at": posted_at_iso,
                     "description": description,
                     "is_remote": is_remote,
                     "search_keyword": term,
@@ -666,6 +730,7 @@ def scrape_remotive_portal(term: str, is_smoke: bool = False) -> list[dict]:
                     "location": j.get("candidate_required_location") or "",
                     "date_posted": pub_date,
                     "posted_at": posted_at.isoformat() if posted_at else "",
+                    "description": _strip_html_description(j.get("description") or j.get("jobDescription") or ""),
                     "is_remote": True,
                     "search_keyword": term,
                 })
@@ -709,6 +774,7 @@ def scrape_jobicy_portal(term: str, is_smoke: bool = False) -> list[dict]:
                 "location": j.get("jobGeo") or "",
                 "date_posted": pub_date,
                 "posted_at": posted_at.isoformat() if posted_at else "",
+                "description": _strip_html_description(j.get("description") or j.get("jobDescription") or ""),
                 "is_remote": True,
                 "search_keyword": term,
             })
@@ -758,6 +824,7 @@ def scrape_remoteok_portal(term: str, is_smoke: bool = False) -> list[dict]:
                     "location": j.get("location") or "",
                     "date_posted": date_str,
                     "posted_at": posted_at.isoformat() if posted_at else "",
+                    "description": _strip_html_description(j.get("description") or j.get("jobDescription") or ""),
                     "is_remote": True,
                     "search_keyword": term,
                 })
@@ -800,6 +867,7 @@ def scrape_arbeitnow_portal(term: str, is_smoke: bool = False) -> list[dict]:
                 "location": j.get("location") or "",
                 "date_posted": posted_at.strftime("%Y-%m-%d") if posted_at else "",
                 "posted_at": posted_at.isoformat() if posted_at else "",
+                "description": _strip_html_description(j.get("description") or j.get("jobDescription") or ""),
                 "is_remote": is_remote,
                 "search_keyword": term,
             })
@@ -853,7 +921,7 @@ def main():
             all_jobs.extend(scrape_remoteok_portal("Data & Software", is_smoke=args.smoke_test))
             all_jobs.extend(scrape_jobicy_portal("Data & Analytics", is_smoke=args.smoke_test))
             all_jobs.extend(scrape_arbeitnow_portal("Data & Software", is_smoke=args.smoke_test))
-            terms = ["Data Analyst"] if args.smoke_test else SEARCH_TERMS
+            terms = ["Data Analyst"] if args.smoke_test else BUILTIN_SEARCH_TERMS
             for term in terms:
                 all_jobs.extend(scrape_builtin_portal(term, is_smoke=args.smoke_test))
 

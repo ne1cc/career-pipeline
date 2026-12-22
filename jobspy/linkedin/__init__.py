@@ -220,7 +220,9 @@ class LinkedIn(Scraper):
         if full_descr:
             job_details = self._get_job_details(job_id)
             description = job_details.get("description")
-        is_remote = is_job_remote(title, description, location)
+        is_remote = bool(self.scraper_input and self.scraper_input.is_remote) or is_job_remote(
+            title, description, location
+        )
 
         return JobPost(
             id=f"li-{job_id}",
@@ -248,12 +250,12 @@ class LinkedIn(Scraper):
         :param job_page_url:
         :return: dict
         """
-        # 1. Try the public job page, then the logged-out guest endpoint → the page often
-        #    redirects to signup or omits the markup, the guest endpoint does neither
+        # 1. Try the logged-out guest endpoint first, then the public job page → the guest
+        #    endpoint avoids signup redirects and cuts per-posting detail requests in half
         soup = None
         for url in (
-            f"{self.base_url}/jobs/view/{job_id}",
             f"{self.base_url}/jobs-guest/jobs/api/jobPosting/{job_id}",
+            f"{self.base_url}/jobs/view/{job_id}",
         ):
             page = self._fetch_job_page(url)
             if page is not None:

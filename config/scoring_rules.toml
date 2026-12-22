@@ -160,3 +160,10 @@ provider = "agy"
 model = "gemini-4-hydrogen-medium"
 fallback_provider = "claude-cli"
 fallback_model = "sonnet"
+
+[export_report]
+# `W` in the cockpit: after saving the .xlsx, parse it and generate <stem>_strategy.md.
+provider = "agy"
+model = "gemini-4-hydrogen-medium"
+fallback_provider = "claude-cli"
+fallback_model = "sonnet"

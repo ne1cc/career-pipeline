@@ -509,8 +509,35 @@ def test_company_watchlist_boost_and_enrich_stub(tmp_path):
         assert stats == {"checked": 2, "enriched": 2, "dropped": 1}
 
         rows = {
-            r[0]: r[1]
-            for r in con.execute("SELECT apply_url, priority_score FROM jobs_master").fetchall()
+            r[0]: (r[1], r[2], r[3])
+            for r in con.execute(
+                "SELECT apply_url, priority_score, match_score, matched_skills FROM jobs_master"
+            ).fetchall()
         }
-        assert rows["https://example.com/stub1"] > 25.0
-        assert rows["https://example.com/stub2"] < 0.0
+        assert rows["https://example.com/stub1"][0] > 25.0
+        assert rows["https://example.com/stub1"][1] > 0.0
+        assert "dbt" in (rows["https://example.com/stub1"][2] or "").lower()
+        assert rows["https://example.com/stub2"][0] < 0.0
+
+
+def test_enrich_fetch_jd_routes_linkedin_to_jd_fetch(monkeypatch):
+    from cockpit import enrich
+
+    called_urls: list[str] = []
+
+    def fake_fetch_jd(url: str, timeout: float = 10):
+        called_urls.append(url)
+        return "Build SQL and Python pipelines on DuckDB and dbt. " * 10
+
+    monkeypatch.setattr(enrich, "fetch_jd", fake_fetch_jd)
+    text = enrich.fetch_jd_from_url("https://www.linkedin.com/jobs/view/1234567890")
+    assert called_urls == ["https://www.linkedin.com/jobs/view/1234567890"]
+    assert text is not None and len(text) >= 200
+    assert enrich.fetch_jd_from_url("https://www.indeed.com/viewjob?jk=abc") is None
+
+
+def test_pipeline_monitor_expected_outputs_match_runner():
+    from cockpit import pipeline_monitor
+
+    assert set(pipeline_monitor.EXPECTED_OUTPUTS) == set(run_parallel.EXPECTED_OUTPUTS)
+    assert len(pipeline_monitor.EXPECTED_OUTPUTS) == 12

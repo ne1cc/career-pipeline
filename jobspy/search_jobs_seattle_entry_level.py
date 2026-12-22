@@ -16,9 +16,9 @@ locations = [
     "Seattle, WA",
 ]
 
-# Specifically focused on entry-level, junior, and associate roles
+# Distinct entry-level/junior/new-grad queries not already scraped by search_jobs_seattle.py
 search_terms = [
-    # Core Data & Analytics (Entry Level)
+    # Core Data & Analytics (Entry Level / New Grad)
     "Entry Level Data Analyst",
     "Junior Data Analyst",
     "Associate Data Analyst",
@@ -28,13 +28,14 @@ search_terms = [
     "Junior Data Scientist",
     "Entry Level Analytics Engineer",
     "Junior Analytics Engineer",
+    "New Grad Data Engineer",
+    "New Grad Data Analyst",
+    "New Grad Business Analyst",
 
-    # Business Intelligence & Systems (Entry Level)
+    # Business Intelligence (Entry Level)
     "Entry Level BI Developer",
     "Junior BI Engineer",
     "Entry Level Business Intelligence Analyst",
-    "Junior Computer Systems Analyst",
-    "Entry Level Programmer Analyst",
 
     # Domain-Specific Analytics (Entry Level)
     "Entry Level Financial Analyst",
@@ -44,33 +45,18 @@ search_terms = [
     "Entry Level Risk Analyst",
     "Junior Sales Operations Analyst",
 
-    # Consulting & General (Entry Level)
-    "Associate Data & Analytics",
-    "Technology Advisory Associate",
+    # Consulting & Strategy (Entry Level)
     "Entry Level Strategy Consultant",
     "Junior Business Analytics Consultant",
 
-    # Software Engineering & Developer (Entry Level)
-    "Associate Software Engineer",
-    "Junior Software Engineer",
+    # Software & Security (Entry Level / New Grad)
     "Entry Level Software Engineer",
-    "Junior Developer",
-    "Junior Full Stack Developer",
     "Entry Level Software Developer",
-
-    # Security (Entry Level)
-    "Junior Security Engineer",
-    "Associate Security Engineer",
     "Entry Level Security Engineer",
-    "Cybersecurity Analyst",
-    "SOC Analyst",
+    "New Grad Security Engineer",
 
     # Stepping-Stone & Pivot Entry Roles
-    "Associate Solutions Engineer",
-    "Implementation Specialist",
-    "Technical Support Engineer",
     "Junior QA Engineer",
-    "Data Operations Specialist",
     "Product Operations Associate",
     "Operations Associate",
 ]
@@ -116,15 +102,13 @@ if __name__ == "__main__":
                     site_name=[
                         "indeed",
                         "linkedin",
-                        "google",
                     ],
                     search_term=term,
                     location=loc,
-                    google_search_term=f"{term} jobs near {loc} since yesterday",
                     country_indeed="USA",
-                    results_wanted=100,
+                    results_wanted=75,
                     hours_old=48,
-                    linkedin_fetch_description=True,
+                    linkedin_fetch_description=False,
                 )
                 if jobs.attrs.get("scrape_errors"):
                     had_errors = True

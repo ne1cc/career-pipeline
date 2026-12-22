@@ -94,6 +94,8 @@ Inside the Titles view: `Enter` shows only that role's jobs, `x` cycles the tier
 | Key | What it does |
 |---|---|
 | `space` | Mark / unmark the row (shown with `●`) and move down |
+| `Ctrl`+click | Add / remove one row; the highlighted row stays selected |
+| `Shift`+click | Select from the last clicked row to this one. On Windows use `Alt`+click: the terminal keeps `Shift`+click for copying text |
 | `Esc` | Clear all marks |
 | `G` | **Generate dossiers** for every marked job (or the cursor job if none are marked). Runs 3 at a time on your own claude/agy account. More than 10 marked asks you to press `G` again to confirm |
 | `o` / `O` | With marks: open every marked apply page in background tabs |
@@ -254,6 +256,25 @@ cd career-pipeline
 
 ---
 
+### Cockpit only, without the scrapers (Windows)
+
+```powershell
+git clone https://github.com/ne1cc/career-pipeline.git
+cd career-pipeline
+./install-tui.ps1        # PowerShell 7; flags: -NoBrowser, -NoShortcut
+```
+
+This installs the TUI, ingest and dossier commands into `.venv`, adds `cockpit.cmd` to `~/.local/bin` (or beside an older `cockpit` already on your PATH), and puts a **Cockpit Inbox** shortcut on your desktop.
+
+1. Drag scraped `.xlsx`, `.xls` or `.csv` files onto **Cockpit Inbox** (`data/inbox/`).
+2. Run `cockpit ingest --inbox` (`--sheet all` reads every sheet, not only `Action Items`).
+3. Run `cockpit`.
+
+Files stay in the inbox after ingest. Ingesting them again adds no duplicate jobs.
+The scraper commands (`run`, `pipeline`, `retry`) and the macOS-only ones (`install-agent`, `keychain-setup`) do not work in this install.
+
+---
+
 ## 2. Personalize With Your Resumes & Profile (`cockpit onboard`)
 
 Bring your own `.pdf`, `.docx`, or `.md` resumes and configure your target roles, locations, and compensation floor:
@@ -402,10 +423,13 @@ See [`cockpit` commands](#cockpit-commands-in-the-terminal) in the Command Cheat
 
 Running `cockpit pipeline run` (or `jobspy-pipeline`) executes a 4-stage automated workflow:
 
-1. **Step 1 — Parallel Scraping (`run_parallel.py`)**: Spawns 9 concurrent scraper tasks across JobSpy boards (`search_jobs_remote.py`, `search_jobs_seattle.py`, `search_jobs_seattle_entry_level.py`, `search_jobs_west.py`, `search_jobs_seattle_msba.py`, `search_jobs_msba_west.py`), direct ATS boards (`search_jobs_ats.py`), tech portals (`search_jobs_portals.py`), and open GitHub job feeds from AIHawk's [data-sources list](https://github.com/feder-cr/Jobs_Applier_AI_Agent/blob/main/docs/data-sources.md) (`search_jobs_feeds.py`: SimplifyJobs and vanshb03 new-grad lists, ApplyGuy, Headcount Labs internships, ats-new-jobs-feed, open-jobs-data, and entry/intern rows from riley's aggregator), with automatic retry on transient failures.
+1. **Step 1 — 3-Lane Parallel Scraping (`run_parallel.py`)**: Runs 12 scrapers in three lanes with automatic one-shot retry on failure or low yield:
+   - **Immediate API/direct lane**: `search_jobs_ats.py`, `search_jobs_portals.py`, `search_jobs_campus.py`, `search_jobs_feeds.py`, and `search_jobs_landoffer.py` run immediately in parallel.
+   - **Concurrency-capped board lane**: `search_jobs_remote.py`, `search_jobs_seattle.py`, `search_jobs_seattle_entry_level.py`, `search_jobs_west.py`, and `search_jobs_internships.py` run with at most `JOBSPY_BOARD_CONCURRENCY` (default `2`) concurrent processes to avoid LinkedIn 429 storms; `search_jobs_internships.py` reuses `JOBSPY_SHARED_RESULTS_DIR/ats_direct_jobs.csv` when available.
+   - **Derived lane**: `search_jobs_seattle_msba.py` and `search_jobs_msba_west.py` run after upstream lanes finish and filter fresh CSVs via `JOBSPY_SHARED_RESULTS_DIR` (falling back to fast standalone scraping when run alone).
 2. **Step 2 — Multi-Tab Excel Workbook**: Compiles discrete CSVs into `jobspy/scraped jobs/results/YYYY_MM/YYYY_MM_DD/Job_Report_YYYY_MM_DD.xlsx` with curated `Action Items`, `Last 72 Hours`, `Developer & Security`, and `New Since Last Run` tabs.
 3. **Step 3 — Optional Email Delivery**: If `"email_enabled": true` and valid SMTP credentials are set in `pipeline_config.json`, emails the Excel report. When `"email_enabled": false` (the default on fresh clones), Step 3 is skipped cleanly without blocking ingestion.
-4. **Step 4 — Cockpit DuckDB Ingest & Health Audit**: Deduplicates and scores all scraped jobs into `data/job_funnel.duckdb` and audits scraper yield against 14-day rolling averages.
+4. **Step 4 — Cockpit DuckDB Ingest, JD Enrichment & Health Audit**: Deduplicates and scores all scraped jobs into `data/job_funnel.duckdb`, runs `cockpit enrich --limit 250` (fetching Greenhouse/Lever APIs, LinkedIn guest pages, and JSON-LD ATS pages to recompute both `priority_score` and `match_score`), verifies recent apply links, and audits scraper yield against 14-day rolling averages.
 
 ### Portal Watch Mode
 

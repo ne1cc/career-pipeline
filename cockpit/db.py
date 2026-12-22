@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -50,14 +51,14 @@ def resolve_db_path(given: Path | str | None = None) -> Path:
                     main_db = main_repo / "data" / "job_funnel.duckdb"
                     if main_db.exists() or not (REPO_ROOT / "data" / "job_funnel.duckdb").exists():
                         return main_db.resolve()
-        except Exception:
+        except OSError:
             pass
 
     return (REPO_ROOT / "data" / "job_funnel.duckdb").resolve()
 
 
 DB_PATH = resolve_db_path()
-TMUX_CACHE = Path("/tmp/jobcockpit_tmux.cache")
+TMUX_CACHE = Path(tempfile.gettempdir() if os.name == "nt" else "/tmp") / "jobcockpit_tmux.cache"
 DAILY_GOAL = 15
 PACIFIC = ZoneInfo("America/Los_Angeles")
 # Every state that means the employer responded favourably, in pipeline order.
@@ -173,21 +174,73 @@ _INSERT_COLS = (
 _TS_COLS = ("discovered_at", "applied_at", "last_updated_at", "saved_at", "intel_updated_at", "last_verified_at")
 _TS_AS_TEXT = f"* EXCLUDE ({', '.join(_TS_COLS)}), " + ", ".join(f"{c}::VARCHAR AS {c}" for c in _TS_COLS)
 LOCK_RETRIES, LOCK_WAIT_S = 10, 0.2
+# Tracks DB files whose SCHEMA DDL has already run in this process: resolved path -> (dev, ino, birthtime_ns).
+_INITIALIZED_DBS: dict[Path, tuple[int, int, int]] = {}
+# Expected `jobs_master` columns learned on first SCHEMA run so dropped/missing columns still trigger migration.
+_EXPECTED_JOB_COLUMNS: frozenset[str] = frozenset()
 
 
-def connect(path: Path | None = None) -> duckdb.DuckDBPyConnection:
-    """Waits up to LOCK_RETRIES x LOCK_WAIT_S for another process's short session to finish."""
+def _db_file_identity(path: Path) -> tuple[int, int, int] | None:
+    """Return a stable filesystem identity tuple for `path`, or None if the file does not exist yet."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, getattr(st, "st_birthtime_ns", 0))
+
+
+def _jobs_master_columns(con: duckdb.DuckDBPyConnection) -> frozenset[str]:
+    """Read `jobs_master` column names from DuckDB's in-memory catalog (read-only, no table scan)."""
+    rows = con.execute("SELECT column_name FROM duckdb_columns() WHERE table_name = 'jobs_master'").fetchall()
+    return frozenset(r[0] for r in rows)
+
+
+def reset_schema_cache() -> None:
+    """Clear the per-process schema-initialization cache (useful for tests that recreate DB files)."""
+    _INITIALIZED_DBS.clear()
+
+
+def connect(path: Path | None = None, *, force_init: bool = False) -> duckdb.DuckDBPyConnection:
+    """Open a DuckDB connection, retrying lock contention and running SCHEMA DDL only when needed.
+
+    Contract:
+    - Retries `duckdb.IOException` lock errors up to `LOCK_RETRIES` times (`LOCK_WAIT_S` between tries).
+    - Skips `SCHEMA` when the DB file identity is cached and `jobs_master` still has all expected columns.
+    - Runs `SCHEMA` on first open, `:memory:`, `force_init=True`, file replacement, or missing columns.
+
+    Limits: Catalog check verifies `jobs_master` columns only; `force_init=True` forces full DDL.
+    """
+    global _EXPECTED_JOB_COLUMNS
     path = path or DB_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
+    is_memory = str(path) == ":memory:"
+    if not is_memory:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    # 1. Open connection with bounded lock retries
     for attempt in range(LOCK_RETRIES + 1):
         try:
             con = duckdb.connect(str(path))
             break
         except duckdb.IOException as e:
-            if "lock" not in str(e).lower() or attempt == LOCK_RETRIES:
+            busy = any(s in str(e).lower() for s in ("lock", "used by another process"))
+            if not busy or attempt == LOCK_RETRIES:
                 raise
             time.sleep(LOCK_WAIT_S)
+    # 2. Skip DDL/UPDATE migration when file identity matches and catalog still has every expected column
+    if not is_memory and not force_init and _EXPECTED_JOB_COLUMNS:
+        resolved = path.resolve()
+        file_id = _db_file_identity(resolved)
+        if file_id is not None and _INITIALIZED_DBS.get(resolved) == file_id:
+            if _EXPECTED_JOB_COLUMNS.issubset(_jobs_master_columns(con)):
+                return con
+    # 3. Execute SCHEMA and record file identity + expected column set
     con.execute(SCHEMA)
+    if not _EXPECTED_JOB_COLUMNS:
+        _EXPECTED_JOB_COLUMNS = _jobs_master_columns(con)
+    if not is_memory:
+        resolved = path.resolve()
+        new_id = _db_file_identity(resolved)
+        if new_id is not None:
+            _INITIALIZED_DBS[resolved] = new_id
     return con
 
 
@@ -292,12 +345,9 @@ def fetch_dossier_runs(con: duckdb.DuckDBPyConnection, limit: int = 100) -> list
 
 
 def tmux_line(board: dict[str, int]) -> str:
+    """Format the compact tmux status-bar summary for queued jobs."""
     recent = f" (72h:{board.get('queued_72h', 0)})" if "queued_72h" in board else ""
-    return (
-        f"#[fg=green]Jobs: {board['applied_today']}/{DAILY_GOAL}#[default]"
-        f" | New:{board['queued']}{recent}"
-        f" | H:{board['hold']}"
-    )
+    return f"New:{board['queued']}{recent}"
 
 
 def write_tmux_cache(con: duckdb.DuckDBPyConnection) -> None:
@@ -708,6 +758,20 @@ def set_resume_archetype(con: duckdb.DuckDBPyConnection, dedup_key: str, archety
     )
 
 
+# Washington state: the DC spellings are removed before looking for "WA" / "Washington".
+_DC = r"\bwashington,?\s*(d\.?c\b\.?|district of columbia)"
+_WA = r"\b(wa|washington)\b"
+
+
+def wa_first(location: str) -> str:
+    """Lead a multi-city location with its Washington-state entry, so the WA filter's match is visible."""
+    parts = [p.strip(" \t•") for p in re.split(r"[;|]", location) if p.strip(" \t•")]
+    for part in parts:
+        if re.search(_WA, re.sub(_DC, "", part, flags=re.I), re.I):
+            return part if len(parts) == 1 else f"{part} +{len(parts) - 1}"
+    return location
+
+
 _INTERN_SQL = "is_internship = TRUE AND (is_open IS NULL OR is_open = TRUE) AND (undergrad_only IS NULL OR undergrad_only = FALSE)"
 _NEW_GRAD_SQL = (
     "NOT is_internship AND (is_open IS NULL OR is_open = TRUE) "
@@ -795,12 +859,12 @@ def _job_filter(
     if location and status != "SAVED":
         loc_q = location.strip().lower()
         if loc_q == "wa":
-            # Word-boundary WA / Washington state match, excluding Washington, DC / D.C.
+            # Any listed city may match; a posting that lists excluded states does not offer WA.
             clauses.append(
-                "(regexp_matches(COALESCE(location, ''), '(?i)\\bWA\\b') "
-                "OR (regexp_matches(COALESCE(location, ''), '(?i)\\bwashington\\b') "
-                "AND NOT regexp_matches(COALESCE(location, ''), '(?i)\\bwashington,?\\s*d\\.?c\\.?\\b')))"
+                "(regexp_matches(regexp_replace(COALESCE(location, ''), ?, '', 'gi'), ?, 'i') "
+                "AND NOT regexp_matches(COALESCE(location, ''), 'excluded', 'i'))"
             )
+            params += [_DC, _WA]
         else:
             clauses.append("(lower(COALESCE(location, '')) LIKE ? OR (is_remote AND ? = 'remote'))")
             params += [f"%{loc_q}%", loc_q]
