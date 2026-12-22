@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import webbrowser
 from pathlib import Path
 
 KEYCHAIN_SERVICE = "jobcockpit-gmail"
@@ -14,6 +15,10 @@ def posix_path(path: str) -> str:
 
 
 def copy_to_clipboard(text: str) -> None:
+    if sys.platform == "win32":
+        # clip.exe reads UTF-16; UTF-8 input would be decoded with the ANSI code page.
+        subprocess.run(["clip"], input=text.encode("utf-16"), check=False)
+        return
     data = text.encode("utf-8")
     try:
         subprocess.run(["/usr/bin/pbcopy"], input=data, check=True)
@@ -35,7 +40,29 @@ def copy_resume_path(resume_path: str) -> str:
     return path
 
 
+def _chrome_path() -> str | None:
+    """Installed chrome.exe from the Windows App Paths registry (per-user install first)."""
+    import winreg
+
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            return winreg.QueryValue(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe")
+        except OSError:
+            continue
+    return None
+
+
 def open_url(url: str, background: bool = False) -> None:
+    if sys.platform == "win32":
+        # Launch Chrome itself: the shell would hand e.g. LinkedIn links to the app registered for that site.
+        if url.startswith(("https://", "http://")) and (chrome := _chrome_path()):
+            try:
+                subprocess.Popen([chrome, url])
+                return
+            except OSError:
+                pass
+        webbrowser.open(url)
+        return
     cmd = ["/usr/bin/open", "-g", url] if background else ["/usr/bin/open", url]
     try:
         subprocess.run(cmd, check=True)
@@ -53,9 +80,12 @@ def open_url(url: str, background: bool = False) -> None:
         pass
 
 
-def quicklook(resume_path: str) -> subprocess.Popen[bytes]:
-    """Preview a resume PDF with QuickLook on macOS, or xdg-open on Linux."""
+def quicklook(resume_path: str) -> subprocess.Popen[bytes] | None:
+    """Preview a resume with QuickLook on macOS, the default app on Windows, or xdg-open on Linux."""
     target = posix_path(resume_path)
+    if sys.platform == "win32":
+        open_file(target)
+        return None
     cmd = ["/usr/bin/qlmanage", "-p", target] if sys.platform == "darwin" else ["xdg-open", target]
     return subprocess.Popen(
         cmd,
@@ -86,6 +116,12 @@ KEYCHAIN_GEMINI_SERVICE = "jobcockpit-gemini"
 
 
 def open_file(path: str | Path, app: str | None = None) -> None:
+    if sys.platform == "win32":
+        try:
+            os.startfile(path)
+        except OSError:
+            pass
+        return
     try:
         cmd = ["/usr/bin/open"]
         if app:

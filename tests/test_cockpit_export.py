@@ -100,9 +100,14 @@ def test_export_jobs_xlsx_writes_styled_workbook(tmp_path):
 def test_tui_72h_and_location_filter_exports_filtered_xlsx(db_path, tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     (tmp_path / "Downloads").mkdir(parents=True, exist_ok=True)
+    calls: list[tuple[str, str]] = []
+
+    def fake_generate(system_prompt: str, user_content: str) -> str:
+        calls.append((system_prompt, user_content))
+        return "# Strategy Report\n\nApply to SeattleCo first."
 
     async def drive() -> None:
-        app = JobCockpitApp(db_path, export_dir=tmp_path / "dossiers")
+        app = JobCockpitApp(db_path, export_dir=tmp_path / "dossiers", generate=fake_generate)
         async with app.run_test() as pilot:
             # 1. Press `t` to filter by last 72 hours, then `/` + `WA` for Washington roles.
             await pilot.press("t")
@@ -115,13 +120,14 @@ def test_tui_72h_and_location_filter_exports_filtered_xlsx(db_path, tmp_path, mo
             await pilot.pause()
             assert [r["company"] for r in app.rows] == ["SeattleCo"]
 
-            # 2. Press `W` to export the filtered list to .xlsx.
+            # 2. Press `W` to export the filtered list to .xlsx and trigger the strategy report.
             await pilot.press("W")
             await pilot.pause()
             assert isinstance(app.screen, NoteModal)
             default_val = app.screen.query_one("#note").value
             assert "72h" in default_val and "wa" in default_val.lower() and default_val.endswith(".xlsx")
             await pilot.press("enter")
+            await app.workers.wait_for_complete()
             await pilot.pause()
 
             exported = Path(default_val)
@@ -132,7 +138,55 @@ def test_tui_72h_and_location_filter_exports_filtered_xlsx(db_path, tmp_path, mo
             assert ws.cell(2, 4).value == "SeattleCo"
             assert ws.cell(2, 6).value == "Seattle, WA"
 
+            report = exported.with_name(f"{exported.stem}_strategy.md")
+            assert report.exists()
+            assert "Apply to SeattleCo first." in report.read_text(encoding="utf-8")
+            assert len(calls) == 1
+            assert "SeattleCo" in calls[0][1]
+            assert "https://example.com/seattleco" in calls[0][1]
+
     asyncio.run(drive())
+
+
+def test_generate_export_strategy_report_includes_profile_and_links(tmp_path):
+    rows = [
+        {
+            "priority_score": 27.0,
+            "fit_score": None,
+            "match_score": 50.0,
+            "company": "Amazon",
+            "title": "Data Engineer I | Security",
+            "location": "Seattle, WA",
+            "is_remote": False,
+            "site": "linkedin",
+            "date_posted": "2026-12-14",
+            "status": "QUEUED",
+            "is_saved": False,
+            "resume_archetype": "data_eng",
+            "apply_url": "https://amazon.jobs/en/jobs/123",
+            "notes": "",
+        }
+    ]
+    xlsx = exporters.export_jobs_xlsx(rows, tmp_path / "wa_export.xlsx")
+    co_root = tmp_path / "career_ops"
+    (co_root / "modes").mkdir(parents=True)
+    (co_root / "cv.md").write_text("MSBA candidate with Nandi Security experience", encoding="utf-8")
+    (co_root / "modes" / "_profile.md").write_text("Target: 2027 SWE/Data/Security", encoding="utf-8")
+
+    captured: dict[str, str] = {}
+
+    def fake_gen(sys_prompt: str, user_content: str) -> str:
+        captured["sys"] = sys_prompt
+        captured["user"] = user_content
+        return "# Export Strategy\n\n- Tier 1: Amazon"
+
+    report = exporters.generate_export_strategy_report(xlsx, fake_gen, career_ops_root=co_root)
+    assert report == tmp_path / "wa_export_strategy.md"
+    assert report.read_text(encoding="utf-8").strip() == "# Export Strategy\n\n- Tier 1: Amazon"
+    assert "MSBA candidate" in captured["user"]
+    assert "Target: 2027 SWE/Data/Security" in captured["user"]
+    assert "Data Engineer I \\| Security" in captured["user"]
+    assert "https://amazon.jobs/en/jobs/123" in captured["user"]
 
 
 def test_tui_export_empty_view_does_not_open_modal(db_path, tmp_path):

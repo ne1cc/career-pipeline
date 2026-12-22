@@ -234,7 +234,7 @@ if __name__ == "__main__":
                     country_indeed="USA",
                     results_wanted=100,
                     hours_old=48,
-                    linkedin_fetch_description=True,
+                    linkedin_fetch_description=False,
                 )
 
                 if jobs is not None and jobs.attrs.get("scrape_errors"):

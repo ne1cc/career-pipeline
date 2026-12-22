@@ -8,6 +8,7 @@ Contract:
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 from rich.style import Style
@@ -164,6 +165,10 @@ class TabBar(Static):
                 return
 
 
+# Windows Terminal keeps Shift-click for its own text selection, so Alt-click (reported as meta) ranges there.
+ALT_CLICK_SELECTS_RANGE = sys.platform == "win32"
+
+
 class CockpitTable(DataTable):
     """Job listing DataTable with live-row skipping, render-time cell colors, and Finder-style click select."""
 
@@ -300,19 +305,22 @@ class CockpitTable(DataTable):
         super()._post_selected_message()
 
     async def _on_click(self, event: events.Click) -> None:
-        """Handle Cmd/Ctrl-click toggle, Shift-click range select, and plain click anchor reset."""
+        """Handle Cmd/Ctrl-click toggle, Shift-click (Alt-click on Windows) range, and plain click anchor reset."""
         meta = event.style.meta
         if "row" in meta and "column" in meta:
             row_index = meta["row"]
             column_index = meta["column"]
             if row_index >= 0 and self.show_cursor and self.cursor_type != "none":
-                if event.meta or event.ctrl or event.shift:
+                tui_mod = sys.modules.get("cockpit.tui")
+                alt_range = getattr(tui_mod, "ALT_CLICK_SELECTS_RANGE", ALT_CLICK_SELECTS_RANGE)
+                shift = event.shift or (event.meta and alt_range)
+                if event.meta or event.ctrl or shift:
                     # Suppress DataTable._on_click's RowSelected (runs after us in MRO) when we move cursor_coordinate.
                     self._suppress_click_select = True
                     self.call_later(setattr, self, "_suppress_click_select", False)
                     if hasattr(self.app, "_handle_row_click_select"):
                         self.app._handle_row_click_select(
-                            row_index, shift=event.shift, toggle=bool(event.meta or event.ctrl)
+                            row_index, shift=shift, toggle=bool(event.ctrl or (event.meta and not shift))
                         )
                     self.cursor_coordinate = Coordinate(row_index, column_index)
                     self._scroll_cursor_into_view(animate=True)
