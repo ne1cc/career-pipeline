@@ -8,15 +8,18 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from typing import Any, Callable
 
 import duckdb
 from rich.markup import escape
 from rich.text import Text
+from textual import events
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
-from textual.containers import Horizontal, VerticalScroll
-from textual.widgets import DataTable, Footer, Static
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import DataTable, Footer, Label, Static
 from textual.worker import Worker, WorkerState, get_current_worker
 
 from cockpit import autofill, drafts, exporters, intel, macos, prefill as prefill_mod, titles
@@ -29,6 +32,7 @@ from cockpit.db import (
     applied_summary,
     dossier_counts,
     expire_stale_referral_holds,
+    fetch_dossier_runs,
     fetch_job_transitions,
     fetch_jobs,
     finish_intel,
@@ -100,6 +104,164 @@ TAB_LISTS_STATUS: dict[str | None, set[str] | None] = {
     "DISMISSED": None, None: None,
 }
 
+class DossierBadge(Static):
+    """Clickable tab-row indicator that opens the DossierRunsModal."""
+
+    DEFAULT_CSS = """
+    DossierBadge { width: auto; padding: 0 1; }
+    DossierBadge:hover { background: $boost; }
+    """
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        if hasattr(self.app, "action_dossier_runs"):
+            self.app.action_dossier_runs()
+
+
+DOSSIER_FILTERS = (None, "running", "pending", "failed", "done")
+DOSSIER_STATUS_LABEL = {
+    "running": ("⟳ Running", "bold yellow"),
+    "pending": ("… Queued", "yellow"),
+    "failed": ("✖ Failed", "bold red"),
+    "done": ("✔ Done", "bold green"),
+}
+
+
+class DossierRunsModal(ModalScreen[None]):
+    """Live table of dossier runs (running, queued, failed, completed)."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("q", "close", "Close", show=False),
+        Binding("enter", "open_selected", "Open / Error"),
+        Binding("o", "open_selected", "Open", show=False),
+        Binding("r", "retry_selected", "Retry"),
+        Binding("x", "cycle_filter", "Filter"),
+        Binding("j", "down", "Down", show=False),
+        Binding("k", "up", "Up", show=False),
+    ]
+    DEFAULT_CSS = """
+    DossierRunsModal { align: center middle; }
+    #runs-box { width: 112; max-width: 96%; height: auto; max-height: 85%; border: round $accent; padding: 0 1; background: $surface; }
+    #runs-header { padding: 0 0 1 0; }
+    #runs-table { height: auto; max-height: 28; }
+    """
+    HEADERS = ("Status", "Company", "Title", "Fit", "Updated")
+
+    def __init__(self, runs: list[dict[str, Any]], on_retry: Callable[[str], None]) -> None:
+        super().__init__()
+        self.runs = runs
+        self._on_retry = on_retry
+        self._filter_idx = 0
+        self._visible: list[dict[str, Any]] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="runs-box"):
+            yield Label("", id="runs-header")
+            yield DataTable(id="runs-table", cursor_type="row", zebra_stripes=True)
+
+    def on_mount(self) -> None:
+        table = self.query_one("#runs-table", DataTable)
+        table.add_columns(*self.HEADERS)
+        self._populate()
+
+    def refresh_runs(self, runs: list[dict[str, Any]]) -> None:
+        """Update modal rows in place while keeping the cursor on the same job when possible."""
+        cur_key = self._selected_key()
+        self.runs = runs
+        self._populate(preserve_key=cur_key)
+
+    def _populate(self, preserve_key: str | None = None) -> None:
+        counts = {s: 0 for s in ("running", "pending", "done", "failed")}
+        for r in self.runs:
+            st = r.get("intel_status")
+            if st in counts:
+                counts[st] += 1
+        active_filter = DOSSIER_FILTERS[self._filter_idx]
+        filter_label = active_filter or "all"
+        header = (
+            f"Dossier Runs ({filter_label}) — "
+            f"{counts['running']} running · {counts['pending']} queued · "
+            f"{counts['done']} done · {counts['failed']} failed  "
+            "(Enter: open/error · r: retry · x: filter · Esc: close)"
+        )
+        self.query_one("#runs-header", Label).update(header)
+
+        self._visible = [
+            r for r in self.runs if active_filter is None or r.get("intel_status") == active_filter
+        ]
+        table = self.query_one("#runs-table", DataTable)
+        table.clear()
+        target_row = 0
+        for idx, r in enumerate(self._visible):
+            key = r["dedup_key"]
+            if preserve_key and key == preserve_key:
+                target_row = idx
+            st = r.get("intel_status") or ""
+            label, style = DOSSIER_STATUS_LABEL.get(st, (st or "—", "dim"))
+            fit_val = r.get("fit_score")
+            fit_str = f"{fit_val:.1f}" if fit_val is not None else "—"
+            updated = str(r.get("intel_updated_at") or "")
+            updated_short = updated[5:16].replace("T", " ") if len(updated) >= 16 else (updated or "—")
+            company = str(r.get("company") or "")[:24]
+            title = str(r.get("title") or "")[:44]
+            table.add_row(Text(label, style=style), company, title, fit_str, updated_short, key=key)
+        if self._visible:
+            table.move_cursor(row=min(target_row, len(self._visible) - 1))
+
+    def _selected_run(self) -> dict[str, Any] | None:
+        table = self.query_one("#runs-table", DataTable)
+        idx = table.cursor_row
+        if 0 <= idx < len(self._visible):
+            return self._visible[idx]
+        return None
+
+    def _selected_key(self) -> str | None:
+        run = self._selected_run()
+        return run.get("dedup_key") if run else None
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        event.stop()
+        self.action_open_selected()
+
+    def action_open_selected(self) -> None:
+        run = self._selected_run()
+        if not run:
+            return
+        st = run.get("intel_status")
+        if st == "done" and run.get("intel_path"):
+            p = Path(run["intel_path"])
+            if p.is_file():
+                macos.open_markdown(p, background=False)
+                self.app.notify(f"Opened {p.name}")
+            else:
+                self.app.notify(f"Dossier file missing: {p}", severity="warning")
+        elif st == "failed":
+            err = str(run.get("intel_error") or "No error details recorded.")
+            self.app.push_screen(AnswerModal(f"{run.get('company', '')} — {run.get('title', '')}", err))
+        else:
+            self.app.notify(f"Dossier is still {st}.")
+
+    def action_retry_selected(self) -> None:
+        run = self._selected_run()
+        if not run:
+            return
+        key = run["dedup_key"]
+        self._on_retry(key)
+        self.app.notify(f"Re-queued {run.get('company', '')}")
+
+    def action_cycle_filter(self) -> None:
+        self._filter_idx = (self._filter_idx + 1) % len(DOSSIER_FILTERS)
+        self._populate()
+
+    def action_down(self) -> None:
+        self.query_one("#runs-table", DataTable).action_cursor_down()
+
+    def action_up(self) -> None:
+        self.query_one("#runs-table", DataTable).action_cursor_up()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
 
 AUTOFILL_PROFILE_DIR = (
     Path.home() / "Library" / "Application Support" / "jobspy-cockpit" / "apply-profile"
@@ -124,6 +286,8 @@ class JobCockpitApp(App[None]):
     Screen {
         background: #0d121d;
     }
+    #tab-row { height: auto; }
+    #tabs { width: 1fr; }
     #score {
         height: 1;
         padding: 0 1;
@@ -250,6 +414,8 @@ class JobCockpitApp(App[None]):
         Binding("I", "rerun_intel", "Re-eval", show=False),
         Binding("M", "generate_marked", "Dossiers", show=False),
         Binding("shift+m", "generate_marked", "Dossiers", show=False),
+        Binding("L", "dossier_runs", "Runs"),
+        Binding("shift+l", "dossier_runs", "Runs", show=False),
         Binding("c", "copy_cover_letter", "Cover", show=False),
         Binding("y", "yank", "Outreach", show=False),
         Binding("r", "referrals", "Referrals", show=False),
@@ -321,6 +487,7 @@ class JobCockpitApp(App[None]):
         self._visual_mode: bool = False
         self._bulk_confirm: frozenset[str] | None = None  # marked set awaiting a second G press
         self._dossier_wait: set[str] = set()  # jobs whose dossier this session is waiting on
+        self._dossier_wait_lock = threading.Lock()
         self._layout_idx: int = 0  # index into LAYOUT_MODES (split, wide JD, table-only)
         self._score_counts_markup: str = ""
         self._score_meta: str = ""
@@ -329,7 +496,9 @@ class JobCockpitApp(App[None]):
 
     def compose(self) -> ComposeResult:
         yield Static(id="score")
-        yield TabBar(id="tabs")
+        with Horizontal(id="tab-row"):
+            yield TabBar(id="tabs")
+            yield DossierBadge(id="dossier-badge")
         with Horizontal(id="workspace"):
             yield CockpitTable(id="table", cursor_type="row", zebra_stripes=True, cell_padding=1)
             with VerticalScroll(id="detail-pane"):
@@ -568,22 +737,13 @@ class JobCockpitApp(App[None]):
         self._show(table.cursor_row)
 
     def _render_score(self, counts: dict[str, int]) -> None:
-        """Write the title bar: daily goal/metrics, context metadata, dossier status, and mode pills.
+        """Write the title bar: daily goal/metrics, context metadata, and mode pills.
 
-        Contract: `counts` carries the keys from db.dossier_counts; zero parts are omitted.
+        Contract: caches `counts` from db.dossier_counts so `_render_tabs` can show the live
+        clickable DossierBadge without duplicating counts in the title bar.
         Limits: relies on `_score_counts_markup` and `_score_meta` set by `_reload`; user strings are escaped.
         """
         self._last_dossier_counts = {k: counts.get(k, 0) for k in DOSSIER_KEYS}
-        parts = [
-            f"{n} {word}"
-            for n, word in zip(self._last_dossier_counts.values(), ("generating", "regenerating", "queued"))
-            if n
-        ]
-        dossiers = (
-            f"   [bold #08101c on #fbbf24] Dossiers: {' · '.join(parts)} [/]"
-            if parts
-            else "   [#64748b]Dossiers: idle[/]"
-        )
         if self._visual_mode:
             sel = f"   [bold #08101c on #38bdf8] VISUAL ({len(self.marked)}) [/]"
         elif self.marked:
@@ -593,7 +753,7 @@ class JobCockpitApp(App[None]):
         layout_key, layout_label = LAYOUT_MODES[self._layout_idx]
         layout_tag = f"   [#94a3b8 on #1e293b] {layout_label} [/]" if layout_key != "split" else ""
         meta = f"   [#64748b]{escape(self._score_meta)}[/]" if self._score_meta else ""
-        self.query_one("#score", Static).update(self._score_counts_markup + meta + dossiers + sel + layout_tag)
+        self.query_one("#score", Static).update(self._score_counts_markup + meta + sel + layout_tag)
 
     def _score_cell(self, r: dict[str, Any], tracking: bool) -> str:
         """Format the Score cell text, including the ★ saved and ● marked prefixes."""
@@ -667,19 +827,54 @@ class JobCockpitApp(App[None]):
     def _on_dossier_change(self) -> None:
         """Full reload (keeps cursor/scroll) so both the counter and the Fit column reflect finished dossiers.
 
-        Limits: skipped while a modal is open (its widgets would not be found); the next poll catches up.
+        Limits: when a DossierRunsModal is open, refreshes that modal in place instead of the table behind it.
         """
+        if isinstance(self.screen, DossierRunsModal):
+            with session(self.db_path) as con:
+                runs = fetch_dossier_runs(con)
+                counts = dossier_counts(con)
+            self._render_score(counts)
+            self._render_tabs()
+            self.screen.refresh_runs(runs)
+            return
         if len(self.screen_stack) > 1:
             return
         cur_job = self._job()
         self._reload(self.query_one(DataTable).cursor_row, preserve_key=cur_job.get("dedup_key") if cur_job else None)
+
+    def action_dossier_runs(self) -> None:
+        """Open the live Dossier Runs modal showing active, queued, failed, and completed dossiers."""
+        with session(self.db_path) as con:
+            runs = fetch_dossier_runs(con)
+
+        def retry_one(key: str) -> None:
+            with session(self.db_path) as con:
+                con.execute(
+                    """UPDATE jobs_master
+                       SET is_saved = TRUE,
+                           saved_at = COALESCE(saved_at, CURRENT_TIMESTAMP),
+                           intel_status = 'pending',
+                           intel_error = NULL,
+                           fit_score = NULL
+                       WHERE dedup_key = ?""",
+                    [key],
+                )
+                updated = fetch_dossier_runs(con)
+                counts = dossier_counts(con)
+            self._render_score(counts)
+            self._render_tabs()
+            if isinstance(self.screen, DossierRunsModal):
+                self.screen.refresh_runs(updated)
+            self._kick_intel()
+
+        self.push_screen(DossierRunsModal(runs, on_retry=retry_one))
 
     def _poll_dossiers(self) -> None:
         """Timer hook: read counts off the UI thread so a busy DB lock never stalls the TUI."""
         self.run_worker(self._poll_dossiers_worker, thread=True, group="dossier-poll", exclusive=True, exit_on_error=False)
 
     def _poll_dossiers_worker(self) -> None:
-        """Reload only when counts changed, so dossiers generated by another process (e.g. `cockpit intel`) show up.
+        """Reload when counts changed and auto-open finished dossiers, including external `cockpit intel` runs.
 
         Contract:
         - Uses one short-lived DB session to check both dossier counts and pending autofill jobs.
@@ -699,6 +894,7 @@ class JobCockpitApp(App[None]):
             return  # DB briefly locked by another process; try again next tick.
         if counts != self._last_dossier_counts:
             self.call_from_thread(self._on_dossier_change)
+        self._open_finished_dossiers()
         for key, status in ready_statuses:
             self.call_from_thread(self._autofill_ready, key, status)
 
@@ -1643,7 +1839,18 @@ class JobCockpitApp(App[None]):
         keys = [j["dedup_key"] for j in targets]
         marks = ", ".join("?" for _ in keys)
         with session(self.db_path) as con:
-            con.execute(f"UPDATE jobs_master SET intel_status = 'pending', fit_score = NULL WHERE dedup_key IN ({marks})", keys)
+            # Saved jobs are the only ones `claim_intel` and `dossier_counts` see;
+            # clearing `intel_error` also resets previously failed rows cleanly.
+            con.execute(
+                f"""UPDATE jobs_master
+                    SET is_saved = TRUE,
+                        saved_at = COALESCE(saved_at, CURRENT_TIMESTAMP),
+                        intel_status = 'pending',
+                        intel_error = NULL,
+                        fit_score = NULL
+                    WHERE dedup_key IN ({marks})""",
+                keys,
+            )
         label = targets[0]["company"] if len(targets) == 1 else f"{len(targets)} jobs"
         self.notify(f"Re-queued intel for {label}")
         cur = self._job()
@@ -1983,6 +2190,17 @@ class JobCockpitApp(App[None]):
         tab_bar.tab_spans = spans
         tab_bar.update(tabs)
 
+        running = (
+            self._last_dossier_counts.get("dossiers_generating", 0)
+            + self._last_dossier_counts.get("dossiers_regenerating", 0)
+        )
+        badge = (
+            Text(f"⟳ {running} running", style="bold #fbbf24")
+            if running
+            else Text("Dossiers", style="#64748b")
+        )
+        self.query_one("#dossier-badge", DossierBadge).update(badge)
+
     def action_segment(self) -> None:
         with session(self.db_path) as con:
             options: list[str | None] = [None, *list_segments(con)]
@@ -2054,9 +2272,9 @@ class JobCockpitApp(App[None]):
     def _open_finished_dossiers(self) -> None:
         """Open each dossier in One Markdown once, as soon as it finishes generating.
 
-        Contract: runs on the dossier worker thread. A job is noticed while its dossier is pending
-        or running and opened when it turns 'done'; a failed one is dropped without opening.
-        Limits: only dossiers this cockpit generated; ones written by `cockpit intel` are not opened.
+        Contract: safe to call from both the dossier worker and the poll worker. A job is noticed
+        while its dossier is pending or running and opened once when it turns 'done'; a failed one
+        is dropped without opening.
         """
         try:
             with session(self.db_path) as con:
@@ -2065,13 +2283,17 @@ class JobCockpitApp(App[None]):
                 ).fetchall()
         except duckdb.Error:
             return  # DB briefly locked; the next progress signal catches up.
-        for key, status, path in rows:
-            if status in ("pending", "running"):
-                self._dossier_wait.add(key)
-            elif key in self._dossier_wait:
-                self._dossier_wait.discard(key)
-                if status == "done" and path and Path(path).is_file():
-                    macos.open_markdown(path)
+        to_open: list[str] = []
+        with self._dossier_wait_lock:
+            for key, status, path in rows:
+                if status in ("pending", "running"):
+                    self._dossier_wait.add(key)
+                elif key in self._dossier_wait:
+                    self._dossier_wait.discard(key)
+                    if status == "done" and path and Path(path).is_file():
+                        to_open.append(path)
+        for path in to_open:
+            macos.open_markdown(path)
 
     def _dossier_progress(self) -> None:
         """Worker-thread hook after each claim / finished job: open what finished, refresh the table."""

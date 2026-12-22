@@ -63,7 +63,7 @@ AGY_SETTINGS = '{"permissions":{"deny":["command(*)"]}}'
 
 def spend_tier_to_model(tier: str, provider: str = "claude-cli") -> str:
     if provider in AGY_PROVIDERS:
-        return "gemini-4-argon-high" if tier == "premium" else "gemini-4-argon-medium"
+        return "Gemini Helium (High)"
     if provider in CLAUDE_PROVIDERS:
         match tier:
             case "economy":
