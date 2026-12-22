@@ -148,7 +148,7 @@ provider = "claude-cli"
 model = "sonnet"
 # Optional: your own evaluation prompt (replaces modes/oferta.md). CV, profile, evidence bank
 # and the section/SCORE_SUMMARY output contract are still appended so dossiers keep parsing.
-# prompt_file = "~/path/to/my-dossier-prompt.md"
+prompt_file = "config/career_ops/modes/dossier_mentor.md"
 
 [titles]
 # `T` in the cockpit: the AI groups the titles in your current view into roles; counts are exact.

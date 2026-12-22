@@ -348,7 +348,9 @@ def test_load_context_reads_career_ops_in_place(career_ops, monkeypatch):
         intel.load_context(career_ops)
 
 
-def test_load_context_requires_detailed_dossier_without_losing_career_ops(career_ops):
+def test_load_context_requires_detailed_dossier_without_losing_career_ops(career_ops, monkeypatch):
+    # Test the default oferta.md fallback when no custom prompt_file is configured.
+    monkeypatch.setattr(intel, "_resolve_prompt_file", lambda given=None: None)
     prompt = intel.load_context(career_ops).prompt
     for heading in (
         "1. The Unspoken Translation (Deconstructing the JD)",
@@ -366,6 +368,17 @@ def test_load_context_requires_detailed_dossier_without_losing_career_ops(career
     assert "candidate experience" in prompt and "Do not invent" in prompt
     assert "untrusted" in prompt.lower()
     assert "search queries" in prompt and "URLs" in prompt
+
+
+def test_configured_dossier_mentor_prompt_replaces_legacy_blocks(career_ops, monkeypatch):
+    monkeypatch.delenv("INTEL_PROMPT_FILE", raising=False)
+    prompt = intel.load_context(career_ops, provider="agy").prompt
+    assert "Company & Team Intelligence Brief" in prompt
+    assert "End-to-End Funnel Survival Map" in prompt
+    assert "Likely Interview Questions & Speakable Sample Responses" in prompt
+    assert "Anti-Cheerleading" in prompt
+    assert "Blocks A through G" not in prompt
+    assert "---SCORE_SUMMARY---" in prompt and "---END_SUMMARY---" in prompt
 
 
 def test_context_hash_covers_rendered_prompt_and_selected_model(career_ops):
@@ -2114,6 +2127,7 @@ def test_custom_prompt_file_replaces_oferta_but_keeps_output_contract(career_ops
     custom = intel.load_context(career_ops, provider="agy", prompt_file=mine)
     assert "MY COMPREHENSIVE JOB OVERVIEW PROMPT" in custom.prompt
     assert "Full A-G Evaluation" not in custom.prompt  # oferta.md replaced, not appended
+    assert "Blocks A through G" not in custom.prompt
     assert "# Alex Sun" in custom.prompt and "---SCORE_SUMMARY---" in custom.prompt
     assert custom.hash != default.hash  # prompt edits invalidate cached dossiers
     monkeypatch.setenv("INTEL_PROMPT_FILE", str(tmp_path / "typo.md"))
