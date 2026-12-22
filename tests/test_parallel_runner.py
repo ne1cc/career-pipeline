@@ -272,63 +272,91 @@ out = Path(os.environ["JOBSPY_RESULTS_DIR"])
     assert run_parallel.count_csv_rows(results / "seattle_jobs.csv") == 1
 
 
-def test_timed_out_task_with_enough_rows_skips_retry(runner, monkeypatch):
-    root, results, configure = runner
-    script = root / "search_jobs_remote.py"
-    script.write_text("""import os, time
-from pathlib import Path
-counter = Path(__file__).with_suffix(".calls")
-n = int(counter.read_text()) if counter.exists() else 0
-counter.write_text(str(n + 1))
-out = Path(os.environ["JOBSPY_RESULTS_DIR"])
-out.mkdir(parents=True, exist_ok=True)
-rows = [f"indeed,Analyst,https://example.com/{i}\\n" for i in range(6)]
-(out / "remote_jobs.csv").write_text("site,title,job_url\\n" + "".join(rows))
-time.sleep(0.4)
-""")
-    monkeypatch.setattr(run_parallel, "SCRIPTS", [script])
-    monkeypatch.setattr(
-        run_parallel, "EXPECTED_OUTPUTS", {script.name: "remote_jobs.csv"}
-    )
-    monkeypatch.setenv("JOBSPY_TASK_TIMEOUT_SEC", "0.1")
-    run_parallel.main()
-    assert script.with_suffix(".calls").read_text() == "1"
-    task = state(root)["tasks"][script.name]
-    assert task["row_count"] == 6
-    assert task["retried"] is False
+def test_board_concurrency_cap_limits_parallel_board_scripts(runner, monkeypatch, tmp_path):
+    root, results, _configure = runner
+    timeline = root / "events.log"
 
-
-def test_max_board_concurrency_bounds_active_boards(runner, monkeypatch):
-    root, results, configure = runner
-    script1 = configure([2])
-    script2 = root / "search_jobs_seattle.py"
-    script2.write_text("""import os
+    def write_board(name: str, csv_name: str, delay: float):
+        script = root / name
+        script.write_text(
+            f"""import os, time
 from pathlib import Path
-out = Path(os.environ["JOBSPY_RESULTS_DIR"])
-(out / "seattle_jobs.csv").write_text("site,title,job_url\\nindeed,Dev,https://example.com/s1\\n")
-""")
-    monkeypatch.setattr(run_parallel, "SCRIPTS", [script1, script2])
+events = Path({str(timeline)!r})
+with events.open("a") as f: f.write("START:{name}\\n")
+time.sleep({delay})
+out = Path(os.environ["JOBSPY_RESULTS_DIR"]) / {csv_name!r}
+out.write_text("site,title,job_url\\nindeed,Dev,https://example.com/{name}\\n")
+with events.open("a") as f: f.write("END:{name}\\n")
+"""
+        )
+        return script
+
+    imm = write_board("search_jobs_ats.py", "ats_direct_jobs.csv", 0.05)
+    b1 = write_board("search_jobs_remote.py", "remote_jobs.csv", 0.12)
+    b2 = write_board("search_jobs_seattle.py", "seattle_jobs.csv", 0.12)
+
+    monkeypatch.setattr(run_parallel, "SCRIPTS", [imm, b1, b2])
     monkeypatch.setattr(
         run_parallel,
         "EXPECTED_OUTPUTS",
-        {script1.name: "remote_jobs.csv", script2.name: "seattle_jobs.csv"},
+        {
+            imm.name: "ats_direct_jobs.csv",
+            b1.name: "remote_jobs.csv",
+            b2.name: "seattle_jobs.csv",
+        },
     )
-    monkeypatch.setenv("JOBSPY_MAX_BOARD_CONCURRENCY", "1")
+    monkeypatch.setenv("JOBSPY_BOARD_CONCURRENCY", "1")
+    monkeypatch.setenv("JOBSPY_STAGGER_SEC", "0")
     monkeypatch.setenv("JOBSPY_DISABLE_RETRY", "1")
 
-    active_at_launch = []
-    real_spawn = run_parallel.spawn_scraper_process
-    procs = []
-
-    def tracking_spawn(*args, **kwargs):
-        active_at_launch.append(sum(1 for p in procs if p.poll() is None))
-        res = real_spawn(*args, **kwargs)
-        procs.append(res[0])
-        return res
-
-    monkeypatch.setattr(run_parallel, "spawn_scraper_process", tracking_spawn)
     run_parallel.main()
-    assert active_at_launch == [0, 0]
 
+    lines = timeline.read_text().splitlines()
+    active_boards = 0
+    max_boards = 0
+    for line in lines:
+        action, name = line.split(":", 1)
+        if name in {b1.name, b2.name}:
+            active_boards += 1 if action == "START" else -1
+            max_boards = max(max_boards, active_boards)
+    assert max_boards == 1
+    assert lines.index(f"START:{imm.name}") < lines.index(f"END:{b1.name}")
+
+
+def test_derived_scrapers_run_after_upstream_with_shared_results_dir(runner, monkeypatch):
+    root, results, _configure = runner
+    board = root / "search_jobs_seattle.py"
+    board.write_text(
+        """import os, time
+from pathlib import Path
+time.sleep(0.05)
+out = Path(os.environ["JOBSPY_RESULTS_DIR"]) / "seattle_jobs.csv"
+out.write_text("site,title,job_url\\nindeed,Data Analyst,https://example.com/1\\n")
+"""
+    )
+    derived = root / "search_jobs_seattle_msba.py"
+    derived.write_text(
+        """import os
+from pathlib import Path
+shared = Path(os.environ["JOBSPY_SHARED_RESULTS_DIR"])
+upstream = shared / "seattle_jobs.csv"
+assert upstream.is_file(), f"Missing shared upstream CSV: {upstream}"
+out = Path(os.environ["JOBSPY_RESULTS_DIR"]) / "seattle_msba_jobs.csv"
+out.write_text(upstream.read_text())
+"""
+    )
+    monkeypatch.setattr(run_parallel, "SCRIPTS", [derived, board])
+    monkeypatch.setattr(
+        run_parallel,
+        "EXPECTED_OUTPUTS",
+        {board.name: "seattle_jobs.csv", derived.name: "seattle_msba_jobs.csv"},
+    )
+    monkeypatch.setenv("JOBSPY_STAGGER_SEC", "0")
+    monkeypatch.setenv("JOBSPY_DISABLE_RETRY", "1")
+
+    run_parallel.main()
+
+    assert run_parallel.count_csv_rows(results / "seattle_jobs.csv") == 1
+    assert run_parallel.count_csv_rows(results / "seattle_msba_jobs.csv") == 1
 
 

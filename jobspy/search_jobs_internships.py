@@ -59,6 +59,21 @@ SIMPLIFY_JSON_URL = (
 JOBRIGHT_README_URL = (
     "https://raw.githubusercontent.com/jobright-ai/2026-Data-Analysis-Internship/master/README.md"
 )
+JOBRIGHT_README_URLS = [
+    ("Data Analysis", JOBRIGHT_README_URL),
+    (
+        "Software Engineer",
+        "https://raw.githubusercontent.com/jobright-ai/2026-Software-Engineer-Internship/master/README.md",
+    ),
+    (
+        "Business Analyst",
+        "https://raw.githubusercontent.com/jobright-ai/2026-Business-Analyst-Internship/master/README.md",
+    ),
+    (
+        "Product Management",
+        "https://raw.githubusercontent.com/jobright-ai/2026-Product-Management-Internship/master/README.md",
+    ),
+]
 
 
 def flush_jobs_to_csv(jobs_list: list[pd.DataFrame], output_path: Path) -> int:
@@ -107,10 +122,9 @@ def scrape_jobspy_boards(
             try:
                 results_wanted = 15 if smoke_test else 100
                 jobs = scrape_jobs(
-                    site_name=["indeed", "linkedin", "google"],
+                    site_name=["indeed", "linkedin"],
                     search_term=term,
                     location=loc,
-                    google_search_term=f"{term} jobs near {loc}",
                     country_indeed="USA",
                     results_wanted=results_wanted,
                     job_type="internship",
@@ -137,9 +151,27 @@ def scrape_jobspy_boards(
 
 
 def scrape_ats_internships(smoke_test: bool = False) -> list[pd.DataFrame]:
-    """Scrape direct ATS boards for target companies and filter for internship titles."""
-    print(f"\n[1/3] Scraping target company ATS boards for internships...")
+    """Filter internships from shared ATS CSV when available, else scrape live ATS boards."""
+    print(f"\n[2/3] Scraping target company ATS boards for internships...")
     collected: list[pd.DataFrame] = []
+
+    shared_dir = os.environ.get("JOBSPY_SHARED_RESULTS_DIR")
+    if shared_dir and not smoke_test:
+        shared_ats = Path(shared_dir) / "ats_direct_jobs.csv"
+        if shared_ats.is_file() and shared_ats.stat().st_size > 0:
+            try:
+                ats_df = pd.read_csv(shared_ats, low_memory=False)
+                if not ats_df.empty and "title" in ats_df.columns:
+                    mask = ats_df["title"].fillna("").astype(str).str.contains(INTERN_TITLE_PATTERN, na=False)
+                    intern_df = ats_df[mask].copy()
+                    if not intern_df.empty:
+                        collected.append(intern_df)
+                    print(
+                        f"Reused {len(intern_df)} matching internship roles from shared {shared_ats.name}."
+                    )
+                    return collected
+            except Exception as e:
+                print(f"Could not read shared {shared_ats.name} ({e}); falling back to live ATS scrape.")
 
     try:
         from jobspy import search_jobs_ats
@@ -189,21 +221,23 @@ def scrape_curated_lists(smoke_test: bool = False) -> list[pd.DataFrame]:
     except Exception as e:
         print(f"failed: {e}")
 
-    # 2. Jobright Data Analysis Internships
-    print("  > Fetching Jobright Data Analysis README...", end=" ", flush=True)
-    try:
-        resp = session.get(JOBRIGHT_README_URL, headers=headers, timeout=30)
-        if resp.status_code == 200:
-            jobright_df = parse_jobright(resp.text)
-            if not jobright_df.empty:
-                collected.append(jobright_df)
-                print(f"parsed {len(jobright_df)} postings.")
+    # 2. Jobright Internship READMEs (Data Analysis, SWE, BA, PM)
+    feeds = JOBRIGHT_README_URLS[:1] if smoke_test else JOBRIGHT_README_URLS
+    for label, url in feeds:
+        print(f"  > Fetching Jobright {label} Internship README...", end=" ", flush=True)
+        try:
+            resp = session.get(url, headers=headers, timeout=30)
+            if resp.status_code == 200:
+                jobright_df = parse_jobright(resp.text)
+                if not jobright_df.empty:
+                    collected.append(jobright_df)
+                    print(f"parsed {len(jobright_df)} postings.")
+                else:
+                    print("0 postings parsed.")
             else:
-                print("0 postings parsed.")
-        else:
-            print(f"HTTP {resp.status_code}")
-    except Exception as e:
-        print(f"failed: {e}")
+                print(f"HTTP {resp.status_code}")
+        except Exception as e:
+            print(f"failed: {e}")
 
     return collected
 

@@ -47,7 +47,63 @@ def test_scraper_hours_old_and_fetch_description(script_path: Path):
         assert 50 <= results_wanted <= 200, (
             f"{script_path.name} results_wanted={results_wanted} must be bounded (50..200) to avoid 7200s timeouts"
         )
+        # All board scrapers defer full LinkedIn JD fetches to post-ingest enrichment
         assert kwargs.get("linkedin_fetch_description", False) is False
+        # Verify dead `google` site is not queried in any board scraper
+        tree = ast.parse(script_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg == "site_name" and isinstance(node.value, ast.List):
+                sites = [elt.value for elt in node.value.elts if isinstance(elt, ast.Constant)]
+                assert "google" not in sites, f"{script_path.name} must not query dead 'google' site"
+
+
+def test_linkedin_is_remote_honors_scraper_input():
+    from bs4 import BeautifulSoup
+    from jobspy.linkedin import LinkedIn
+    from jobspy.model import ScraperInput, Site
+
+    scraper = LinkedIn()
+    scraper.scraper_input = ScraperInput(
+        site_type=[Site.LINKEDIN],
+        search_term="Data Engineer",
+        location="United States",
+        is_remote=True,
+        linkedin_fetch_description=False,
+    )
+    html = """
+    <div class="base-search-card">
+      <a class="base-card__full-link" href="https://www.linkedin.com/jobs/view/foo-123456"></a>
+      <span class="sr-only">Data Engineer</span>
+      <h4 class="base-search-card__subtitle"><a href="https://www.linkedin.com/company/acme">Acme</a></h4>
+      <div class="base-search-card__metadata">
+        <span class="job-search-card__location">United States</span>
+      </div>
+    </div>
+    """
+    card = BeautifulSoup(html, "html.parser").find("div", class_="base-search-card")
+    post = scraper._process_job(card, "123456", full_descr=False)
+    assert post is not None
+    assert post.is_remote is True
+    assert post.description is None
+
+
+def test_linkedin_get_job_details_tries_guest_endpoint_first(monkeypatch):
+    from bs4 import BeautifulSoup
+    from jobspy.linkedin import LinkedIn
+    from jobspy.model import ScraperInput, Site
+
+    scraper = LinkedIn()
+    scraper.scraper_input = ScraperInput(site_type=[Site.LINKEDIN])
+    seen_urls: list[str] = []
+
+    def fake_fetch(url: str):
+        seen_urls.append(url)
+        return BeautifulSoup('<div class="show-more-less-html__markup"><p>Hello</p></div>', "html.parser")
+
+    monkeypatch.setattr(scraper, "_fetch_job_page", fake_fetch)
+    details = scraper._get_job_details("987654")
+    assert seen_urls == ["https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/987654"]
+    assert details["description"] is not None
 
 
 def test_ats_pre_filter_drops_senior_and_non_us():
