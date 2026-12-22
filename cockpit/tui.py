@@ -10,8 +10,10 @@ import subprocess
 import sys
 from typing import Any, Callable
 
+from rich.console import Group
 from rich.markup import escape
 from rich.style import Style
+from rich.table import Table
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult, SuspendNotSupported
@@ -84,10 +86,122 @@ COLUMNS: tuple[tuple[str, str, int], ...] = (
     ("match", "Match", 6),
 )
 
+# Visual palette and semantic style maps for the Flight Deck TUI theme.
+LAYOUT_MODES: tuple[tuple[str, str], ...] = (
+    ("split", "Split 65/35"),
+    ("wide", "Wide JD 42/58"),
+    ("table", "Table only"),
+)
+STATUS_STYLES: dict[str, Style] = {
+    "NEW": Style(color="#38bdf8"),
+    "APPLIED": Style(color="#34d399"),
+    "OA_RECEIVED": Style(color="#fbbf24", bold=True),
+    "PHONE_SCREEN": Style(color="#fbbf24", bold=True),
+    "TECH_ROUND": Style(color="#fbbf24", bold=True),
+    "FINAL_ROUND": Style(color="#fbbf24", bold=True),
+    "OFFER": Style(color="#08101c", bgcolor="#34d399", bold=True),
+    "REFERRAL_HOLD": Style(color="#c084fc"),
+    "REFERRAL_STALE": Style(color="#f87171", bold=True),
+    "SKIPPED": Style(color="#f87171", dim=True),
+    "REJECTED": Style(color="#f87171", dim=True),
+}
+MODE_STYLES: dict[str, Style] = {
+    "Ref": Style(color="#34d399", bold=True),
+    "Tailored": Style(color="#38bdf8"),
+    "Base": Style(color="#94a3b8"),
+}
+MUTED_CELL = Style(color="#94a3b8")
+COMPANY_CELL = Style(color="#f1f5f9", bold=True)
+
+
+def _fit_color(val: float) -> str:
+    """Return hex color for a 0-5 AI fit score (green >=4.0, amber >=3.0, coral <3.0)."""
+    if val >= 4.0:
+        return "#34d399"
+    return "#fbbf24" if val >= 3.0 else "#f87171"
+
+
+def _score_color(val: float) -> str:
+    """Return hex color for a 0-100 rule priority score (green >=85, sky >=70, slate <70)."""
+    if val >= 85:
+        return "#34d399"
+    return "#38bdf8" if val >= 70 else "#94a3b8"
+
+
+def _match_color(val: float) -> str:
+    """Return hex color for a 0-100 shadow JD match score (green >=75, amber >=55, coral <55)."""
+    if val >= 75:
+        return "#34d399"
+    return "#fbbf24" if val >= 55 else "#f87171"
+
+
+def _row_cell_styles(r: dict[str, Any], tracking: bool) -> dict[str, Style]:
+    """Compute per-column foreground styles for one job row without mutating stored cell strings.
+
+    Contract:
+    - Returns a mapping from column key to Rich Style for every styled column in the row.
+    - Never raises on missing or None numeric fields; falls back to dim/muted styles.
+
+    Limits: Applied only on non-cursor, non-dismissed rows inside CockpitTable._render_cell.
+    """
+    styles: dict[str, Style] = {
+        "company": COMPANY_CELL,
+        "location": MUTED_CELL,
+        "site": MUTED_CELL,
+        "archetype": MUTED_CELL,
+    }
+    # 1. Fit (or Age in Applied/Interviews tracking views)
+    if tracking:
+        age = r.get("age_days")
+        if age is None:
+            styles["fit"] = Style(dim=True)
+        elif age <= 7:
+            styles["fit"] = Style(color="#34d399")
+        elif age <= 14:
+            styles["fit"] = Style(color="#fbbf24")
+        else:
+            styles["fit"] = Style(color="#f87171")
+    else:
+        fit_val = r.get("fit_score")
+        intel_st = r.get("intel_status")
+        if fit_val is not None:
+            styles["fit"] = Style(color=_fit_color(fit_val), bold=fit_val >= 4.0)
+        elif intel_st in ("pending", "running") and r.get("is_saved"):
+            styles["fit"] = Style(color="#fbbf24", bold=True)
+        elif intel_st == "failed":
+            styles["fit"] = Style(color="#f87171", bold=True)
+        else:
+            styles["fit"] = Style(dim=True)
+
+    # 2. Score (or Apply Mode in tracking views)
+    if tracking:
+        styles["score"] = MODE_STYLES.get(apply_mode(r), MUTED_CELL)
+    else:
+        pscore = r.get("priority_score")
+        if pscore is not None:
+            styles["score"] = Style(color=_score_color(pscore), bold=pscore >= 85 or bool(r.get("is_saved")))
+        else:
+            styles["score"] = MUTED_CELL
+
+    # 3. Status and shadow JD Match score
+    status_label = shown(r.get("status"))
+    if status_label in STATUS_STYLES:
+        styles["status"] = STATUS_STYLES[status_label]
+    match_val = r.get("match_score")
+    if match_val is not None:
+        styles["match"] = Style(color=_match_color(match_val), bold=match_val >= 75)
+    else:
+        styles["match"] = Style(dim=True)
+    return styles
+
 
 class NoteModal(ModalScreen[str | None]):
     BINDINGS = [("escape", "cancel", "Cancel")]
-    DEFAULT_CSS = "NoteModal { align: center middle; } #note-box { width: 60; height: auto; border: round $accent; padding: 1 2; background: $surface; }"
+    DEFAULT_CSS = """
+    NoteModal { align: center middle; background: rgba(8, 12, 22, 0.72); }
+    #note-box { width: 64; height: auto; border: round #38bdf8; padding: 1 2; background: #151c2c; }
+    #note-box Label { color: #e2e8f0; padding-bottom: 1; }
+    """
 
     def __init__(self, prompt: str = "Referral contact / note", initial_value: str | None = None) -> None:
         super().__init__()
@@ -129,8 +243,8 @@ class TitlesModal(ModalScreen[Any]):
         Binding("k", "up", "Up", show=False),
     ]
     DEFAULT_CSS = """
-    TitlesModal { align: center middle; }
-    #titles-box { width: 90%; height: 90%; border: round $accent; padding: 0 1; background: $surface; }
+    TitlesModal { align: center middle; background: rgba(8, 12, 22, 0.72); }
+    #titles-box { width: 90%; height: 90%; border: round #38bdf8; padding: 1 2; background: #151c2c; }
     #titles-head { height: auto; padding: 0 0 1 0; }
     #titles-table { height: 1fr; }
     """
@@ -203,8 +317,8 @@ class TitlesModal(ModalScreen[Any]):
 class AnswerModal(ModalScreen[None]):
     BINDINGS = [Binding("escape", "close", "Close"), Binding("q", "close", "Close", show=False)]
     DEFAULT_CSS = """
-    AnswerModal { align: center middle; }
-    #answer-box { width: 80%; height: 85%; border: round $accent; padding: 0 1; background: $surface; }
+    AnswerModal { align: center middle; background: rgba(8, 12, 22, 0.72); }
+    #answer-box { width: 80%; height: 85%; border: round #38bdf8; padding: 1 2; background: #151c2c; }
     """
 
     def __init__(self, question: str, answer: str) -> None:
@@ -263,7 +377,10 @@ class StageMoveModal(ModalScreen[FunnelState | None]):
         Binding("escape", "close", "Cancel"),
         Binding("q", "close", "Cancel", show=False),
     ]
-    DEFAULT_CSS = "StageMoveModal { align: center middle; } #stage-box { width: 44; height: auto; border: round $accent; padding: 1 2; background: $surface; }"
+    DEFAULT_CSS = """
+    StageMoveModal { align: center middle; background: rgba(8, 12, 22, 0.72); }
+    #stage-box { width: 46; height: auto; border: round #38bdf8; padding: 1 2; background: #151c2c; }
+    """
 
     def __init__(self, company: str) -> None:
         super().__init__()
@@ -288,8 +405,8 @@ class FunnelModal(ModalScreen[None]):
 
     BINDINGS = [Binding("escape", "close", "Close"), Binding("q", "close", "Close", show=False)]
     DEFAULT_CSS = """
-    FunnelModal { align: center middle; }
-    #funnel-box { width: 96; height: auto; max-height: 85%; border: round $accent; padding: 0 1; background: $surface; }
+    FunnelModal { align: center middle; background: rgba(8, 12, 22, 0.72); }
+    #funnel-box { width: 96; height: auto; max-height: 85%; border: round #38bdf8; padding: 1 2; background: #151c2c; }
     #funnel-table { height: auto; }
     """
     HEADERS = ("Week", "Applied", "Tailored", "Ref", "Screen", "Tech", "Final", "Offer", "Mature 14d?", "Screen %")
@@ -314,19 +431,175 @@ class FunnelModal(ModalScreen[None]):
         self.dismiss(None)
 
 
+class HelpModal(ModalScreen[None]):
+    """Categorized keyboard shortcut reference and color legend.
+
+    Contract:
+    - Displays all primary and secondary cockpit shortcuts grouped by workflow in an aligned grid.
+    - Dismisses with None on Esc, q, or F1.
+
+    Limits: Static reference table; keep in sync when adding new top-level bindings.
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("q", "close", "Close", show=False),
+        Binding("f1", "close", "Close", show=False),
+    ]
+    DEFAULT_CSS = """
+    HelpModal { align: center middle; background: rgba(8, 12, 22, 0.76); }
+    #help-box {
+        width: 94;
+        max-width: 96%;
+        height: auto;
+        max-height: 92%;
+        border: round #38bdf8;
+        padding: 1 2;
+        background: #151c2c;
+        scrollbar-size: 1 1;
+        scrollbar-background: #151c2c;
+        scrollbar-color: #263248;
+        scrollbar-color-hover: #38bdf8;
+    }
+    """
+
+    SECTIONS: tuple[tuple[str, tuple[tuple[str, str, str, str], ...]], ...] = (
+        (
+            "Navigation & Layout",
+            (
+                ("j / k", "Move down / up", "d / u", "Half-page down / up"),
+                ("g g / G", "Jump to top / bottom", "J / K", "Scroll JD pane down / up"),
+                ("\\", "Cycle pane layout", "Click header", "Sort column (asc/desc/off)"),
+            ),
+        ),
+        (
+            "Triage & Multi-Select",
+            (
+                ("Space", "Toggle mark on row", "V", "Visual range select (j/k)"),
+                ("Shift+↑/↓", "Extend selection", "Cmd/Shift+Clk", "Toggle / range select"),
+                ("b / B", "Save job / Save view", "a / s / S", "Applied / Skip / Bulk skip"),
+                ("x / h / m", "Dismiss / Hold / Stage", "n / z / Esc", "Note / Undo / Clear marks"),
+            ),
+        ),
+        (
+            "Filtering & Views",
+            (
+                ("f / F / Click", "Next / prev / pick tab", "C", "Clear all active filters"),
+                ("? / / / w / D", "Search / Loc / JD / Date", "t / N / E", "72h / New grad / Intern"),
+                ("H / T", "Cycle sheet / AI Titles", "", ""),
+            ),
+        ),
+        (
+            "Application, Dossiers & System",
+            (
+                ("o / O", "Open apply (fg / bg)", "P / A", "Prefill URL / Autofill form"),
+                ("p / c", "Resume / Cover letter", "y / r", "Outreach / Referrals"),
+                ("i / e / I / M", "Dossier / Edit / Re-eval", "X / 1·2·3", "Open folder / Archetype"),
+                ("W / R / q", "Export xlsx / Sync / Quit", "F1", "Toggle this reference"),
+            ),
+        ),
+    )
+
+    def _build_renderable(self) -> Group:
+        """Assemble the aligned Rich grid of shortcut sections and score legend."""
+        items: list[Any] = [
+            Text("Job Cockpit — Keyboard Reference", style="bold #38bdf8"),
+            Text("─" * 86, style="#263248"),
+        ]
+        for heading, rows in self.SECTIONS:
+            items.append(Text(""))
+            items.append(Text(heading, style="bold #f8fafc"))
+            grid = Table.grid(padding=(0, 1))
+            grid.add_column(width=15, style="bold #38bdf8", no_wrap=True)
+            grid.add_column(width=30, style="#cbd5e1", no_wrap=True)
+            grid.add_column(width=15, style="bold #38bdf8", no_wrap=True)
+            grid.add_column(width=28, style="#cbd5e1", no_wrap=True)
+            for k1, d1, k2, d2 in rows:
+                grid.add_row(f" {k1}", d1, k2, d2)
+            items.append(grid)
+
+        legend = Text()
+        legend.append("\nScore Legend\n", style="bold #f8fafc")
+        legend.append(" ■ Strong ", style="bold #34d399")
+        legend.append("(Fit ≥4.0 · Score ≥85 · Match ≥75)   ", style="#94a3b8")
+        legend.append("■ Mid ", style="bold #fbbf24")
+        legend.append("(≥3.0 / ≥55)   ", style="#94a3b8")
+        legend.append("■ Low / Alert\n\n", style="bold #f87171")
+        legend.append("Press Esc, q, or F1 to close", style="#64748b")
+        items.append(legend)
+        return Group(*items)
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="help-box"):
+            yield Static(self._build_renderable())
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class TabBar(Static):
+    """Two-row header displaying clickable stage tabs (row 1) and active filter pills (row 2).
+
+    Contract:
+    - Exposes `tab_spans` as `(start_x, end_x)` content columns matching `TABS` indices.
+    - Clicking inside a tab span on row 0 delegates to `app._select_tab(idx)`.
+
+    Limits: Assumes single-line wrapping for row 1; tabs pushed past narrow terminals are not clickable.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.tab_spans: list[tuple[int, int]] = []
+
+    def on_click(self, event: events.Click) -> None:
+        if event.y != 0:
+            return
+        x = event.x - self.styles.padding.left
+        for idx, (lo, hi) in enumerate(self.tab_spans):
+            if lo <= x < hi:
+                if hasattr(self.app, "_select_tab"):
+                    self.app._select_tab(idx)
+                event.stop()
+                return
+
+
 # Windows Terminal keeps Shift-click for its own text selection, so Alt-click (reported as meta) ranges there.
 ALT_CLICK_SELECTS_RANGE = sys.platform == "win32"
 
 
 class CockpitTable(DataTable):
     DEFAULT_CSS = """
+    CockpitTable {
+        background: #0d121d;
+        scrollbar-size: 1 1;
+        scrollbar-background: #0d121d;
+        scrollbar-color: #263248;
+        scrollbar-color-hover: #38bdf8;
+    }
+    CockpitTable > .datatable--header {
+        background: #182235;
+        color: #94a3b8;
+        text-style: bold;
+    }
+    CockpitTable > .datatable--header-hover {
+        background: #1f2c44;
+        color: #f8fafc;
+    }
+    CockpitTable > .datatable--odd-row {
+        background: #101624;
+    }
+    CockpitTable > .datatable--even-row {
+        background: #0d121d;
+    }
     CockpitTable > .datatable--cursor {
-        background: $block-cursor-background;
+        background: #38bdf8;
         color: #000000;
+        text-style: bold;
     }
     CockpitTable:focus > .datatable--cursor {
-        background: $block-cursor-background;
+        background: #38bdf8;
         color: #000000;
+        text-style: bold;
     }
     """
 
@@ -336,6 +609,7 @@ class CockpitTable(DataTable):
         self.marked_row_keys: set[str] = set()
         self.skipped_row_keys: set[str] = set()
         self.opened_row_keys: set[Any] = set()  # jobs whose application page was already opened: dimmed
+        self.cell_styles: dict[tuple[Any, Any], Style] = {}
         self._suppress_click_select: bool = False
 
     def _next_live_row(self, step: int) -> int | None:
@@ -382,6 +656,35 @@ class CockpitTable(DataTable):
             if any(k in self.highlighted_row_keys for k in keys):
                 return style + Style(bgcolor="grey23")
         return style
+
+    def _render_cell(
+        self,
+        row_index: int,
+        column_index: int,
+        base_style: Style,
+        width: int,
+        cursor: bool = False,
+        hover: bool = False,
+    ) -> Any:
+        """Apply per-cell semantic styles at render time while preserving raw string cell values.
+
+        Contract:
+        - Enhances `base_style` from `self.cell_styles[(row_key, col_key)]` for non-cursor, non-skipped body cells.
+        - Delegates directly to `DataTable._render_cell` so Textual's cell cache keys on the combined style.
+
+        Limits: Skips foreground overrides on cursor rows so cursor contrast stays uniform.
+        """
+        if not cursor and row_index >= 0 and column_index >= 0:
+            row_key = self._row_locations.get_key(row_index)
+            column_key = self._column_locations.get_key(column_index)
+            if (
+                row_key is not None
+                and column_key is not None
+                and row_key.value not in self.skipped_row_keys
+                and (extra := self.cell_styles.get((row_key.value, column_key.value))) is not None
+            ):
+                base_style = base_style + extra
+        return super()._render_cell(row_index, column_index, base_style, width, cursor=cursor, hover=hover)
 
     def _post_selected_message(self) -> None:
         if self._suppress_click_select:
@@ -433,97 +736,151 @@ def _default_autofill_worker(profile_dir: Path) -> autofill.AutofillWorker:
 
 class JobCockpitApp(App[None]):
     CSS = """
-    #score { height: 1; padding: 0 1; background: $boost; }
-    #tabs { height: 2; padding: 0 1; }
-    #table { width: 65%; }
-    #table > .datatable--cursor {
-        background: $block-cursor-background;
-        color: #000000;
+    Screen {
+        background: #0d121d;
     }
-    #table:focus > .datatable--cursor {
-        background: $block-cursor-background;
-        color: #000000;
+    #score {
+        height: 1;
+        padding: 0 1;
+        background: #151c2c;
+        color: #cbd5e1;
     }
-    #detail-pane { width: 35%; border-left: solid $primary; padding: 0 1; }
+    #tabs {
+        height: 3;
+        padding: 0 1;
+        background: #111726;
+        border-bottom: solid #263248;
+    }
+    #workspace {
+        height: 1fr;
+    }
+    #table {
+        width: 65%;
+    }
+    #detail-pane {
+        width: 35%;
+        border-left: solid #263248;
+        background: #0f1523;
+        padding: 1 2;
+        scrollbar-size: 1 1;
+        scrollbar-background: #0f1523;
+        scrollbar-color: #263248;
+        scrollbar-color-hover: #38bdf8;
+    }
+    #detail-pane:focus-within {
+        border-left: solid #38bdf8;
+    }
+    #workspace.layout-wide #table {
+        width: 42%;
+    }
+    #workspace.layout-wide #detail-pane {
+        width: 58%;
+    }
+    #workspace.layout-table #table {
+        width: 100%;
+    }
+    #workspace.layout-table #detail-pane {
+        display: none;
+    }
+    Footer {
+        background: #151c2c;
+        color: #94a3b8;
+    }
+    FooterKey {
+        background: #151c2c;
+    }
+    FooterKey .footer-key--key {
+        background: #1e293b;
+        color: #38bdf8;
+        text-style: bold;
+    }
+    FooterKey .footer-key--description {
+        background: #151c2c;
+        color: #cbd5e1;
+    }
     """
     BINDINGS = [
         # --- Navigation ---
-        Binding("j", "down", "Down"),
-        Binding("k", "up", "Up"),
-        Binding("d", "page_table(0.5)", "½PgDn"),
+        Binding("j", "down", "Move"),
+        Binding("k", "up", "Up", show=False),
+        Binding("d", "page_table(0.5)", "½PgDn", show=False),
         Binding("ctrl+d", "page_table(0.5)", "½PgDn", show=False),
-        Binding("u", "page_table(-0.5)", "½PgUp"),
+        Binding("u", "page_table(-0.5)", "½PgUp", show=False),
         Binding("ctrl+u", "page_table(-0.5)", "½PgUp", show=False),
         Binding("ctrl+f", "page_table(1.0)", "PgDn", show=False),
         Binding("ctrl+b", "page_table(-1.0)", "PgUp", show=False),
-        Binding("g,g", "top", "Top"),
-        Binding("G", "bottom", "Bottom"),
+        Binding("g,g", "top", "Top", show=False),
+        Binding("G", "bottom", "Bottom", show=False),
         Binding("shift+g", "bottom", "Bottom", show=False),
-        Binding("J", "scroll_jd(3)", "JD ↓"),
+        Binding("J", "scroll_jd(3)", "JD ↓", show=False),
         Binding("shift+j", "scroll_jd(3)", "JD ↓", show=False),
-        Binding("K", "scroll_jd(-3)", "JD ↑"),
+        Binding("K", "scroll_jd(-3)", "JD ↑", show=False),
         Binding("shift+k", "scroll_jd(-3)", "JD ↑", show=False),
         # --- Triage & Marks ---
-        Binding("space", "toggle_mark", "Mark"),
-        Binding("V", "visual_mode", "Visual"),
+        Binding("space", "toggle_mark", "Mark", show=False),
+        Binding("V", "visual_mode", "Visual", show=False),
         Binding("shift+v", "visual_mode", "Visual", show=False),
         Binding("shift+down", "select_shift(1)", "Select ↓", show=False),
         Binding("shift+up", "select_shift(-1)", "Select ↑", show=False),
         Binding("escape", "clear_marks", "Clear marks", show=False),
+        Binding("o", "stage(False)", "Open"),
+        Binding("O", "stage(True)", "Open bg", show=False),
+        Binding("b", "toggle_save", "Save"),
+        Binding("B", "save_view", "Save view", show=False),
         Binding("a", "mark('APPLIED')", "Applied"),
         Binding("s", "mark('SKIPPED')", "Skip"),
-        Binding("S", "skip_marked", "Skip marked"),
+        Binding("S", "skip_marked", "Skip marked", show=False),
         Binding("shift+s", "skip_marked", "Skip marked", show=False),
         Binding("x", "dismiss", "Dismiss"),
-        Binding("h", "hold", "Hold"),
-        Binding("z", "undo", "Undo"),
-        Binding("n", "edit_note", "Note"),
+        Binding("h", "hold", "Hold", show=False),
+        Binding("z", "undo", "Undo", show=False),
+        Binding("n", "edit_note", "Note", show=False),
         # --- Filtering & Search ---
-        Binding("question_mark", "search", "Search"),
-        Binding("slash", "location", "Location"),
-        Binding("f", "cycle_filter(1)", "Filter"),
+        Binding("f", "cycle_filter(1)", "Tab"),
         Binding("F", "cycle_filter(-1)", "Filter back", show=False),
         Binding("shift+f", "cycle_filter(-1)", "Filter back", show=False),
-        Binding("t", "toggle_72h", "72h"),
-        Binding("N", "toggle_new_grad", "New grad"),
+        Binding("question_mark", "search", "Search"),
+        Binding("slash", "location", "Location"),
+        Binding("C", "clear_filters", "Clear"),
+        Binding("shift+c", "clear_filters", "Clear", show=False),
+        Binding("t", "toggle_72h", "72h", show=False),
+        Binding("N", "toggle_new_grad", "New grad", show=False),
         Binding("shift+n", "toggle_new_grad", "New grad", show=False),
-        Binding("E", "toggle_intern", "Intern"),
+        Binding("E", "toggle_intern", "Intern", show=False),
         Binding("shift+e", "toggle_intern", "Intern", show=False),
-        Binding("D", "filter_date", "Date"),
-        Binding("w", "filter_jd_keywords", "JD Words"),
+        Binding("D", "filter_date", "Date", show=False),
+        Binding("w", "filter_jd_keywords", "JD Words", show=False),
         Binding("T", "titles", "Titles"),
         Binding("escape", "cancel_titles", "Cancel grouping", show=False),
         # --- Application & Docs ---
-        Binding("o", "stage(False)", "Open"),
-        Binding("O", "stage(True)", "Open bg", show=False),
-        Binding("p", "preview", "Preview"),
-        Binding("P", "prefill", "Prefill"),
+        Binding("p", "preview", "Preview", show=False),
+        Binding("P", "prefill", "Prefill", show=False),
         Binding("shift+p", "prefill", "Prefill", show=False),
-        Binding("A", "autofill", "Autofill"),
+        Binding("A", "autofill", "Autofill", show=False),
         Binding("shift+a", "autofill", "Autofill", show=False),
-        Binding("i", "open_dossier", "Dossier"),
-        Binding("e", "edit_dossier", "Edit (nvim)"),
+        Binding("i", "open_dossier", "Dossier", show=False),
+        Binding("e", "edit_dossier", "Edit (nvim)", show=False),
         Binding("v", "edit_dossier", "Nvim", show=False),
-        Binding("I", "rerun_intel", "Re-eval"),
-        Binding("M", "generate_marked", "Dossiers"),
+        Binding("I", "rerun_intel", "Re-eval", show=False),
+        Binding("M", "generate_marked", "Dossiers", show=False),
         Binding("shift+m", "generate_marked", "Dossiers", show=False),
-        Binding("b", "toggle_save", "Save/MD"),
-        Binding("B", "save_view", "Save view"),
-        Binding("c", "copy_cover_letter", "Cover"),
-        Binding("y", "yank", "Outreach"),
-        Binding("r", "referrals", "Referrals"),
-        Binding("X", "open_folder", "Folder"),
+        Binding("c", "copy_cover_letter", "Cover", show=False),
+        Binding("y", "yank", "Outreach", show=False),
+        Binding("r", "referrals", "Referrals", show=False),
+        Binding("X", "open_folder", "Folder", show=False),
         Binding("shift+x", "open_folder", "Folder", show=False),
-        Binding("m", "move_stage", "Stage"),
-        Binding("1", "archetype('swe_backend')", "swe"),
-        Binding("2", "archetype('data_eng')", "data"),
-        Binding("3", "archetype('analytics_msba')", "analytics"),
-        # --- System ---
-        Binding("H", "segment", "Sheet"),
+        Binding("m", "move_stage", "Stage", show=False),
+        Binding("1", "archetype('swe_backend')", "swe", show=False),
+        Binding("2", "archetype('data_eng')", "data", show=False),
+        Binding("3", "archetype('analytics_msba')", "analytics", show=False),
+        # --- Layout & System ---
+        Binding("backslash", "cycle_layout", "Layout"),
+        Binding("H", "segment", "Sheet", show=False),
         Binding("shift+h", "segment", "Sheet", show=False),
-        Binding("W", "export_xlsx", "Export"),
+        Binding("W", "export_xlsx", "Export", show=False),
         Binding("shift+w", "export_xlsx", "Export", show=False),
-        Binding("R", "sync", "Sync mail"),
+        Binding("R", "sync", "Sync mail", show=False),
+        Binding("f1", "help", "Help"),
         Binding("q", "quit", "Quit"),
         Binding("alt+shift+j", "quit", "Quit", show=False),
         Binding("alt+j", "quit", "Quit", show=False),
@@ -578,11 +935,14 @@ class JobCockpitApp(App[None]):
         self._visual_mode: bool = False
         self._bulk_confirm: frozenset[str] | None = None  # marked set awaiting a second G press
         self._dossier_wait: set[str] = set()  # jobs whose dossier this session is waiting on
+        self._layout_idx: int = 0  # index into LAYOUT_MODES (split, wide JD, table-only)
+        self._score_counts_markup: str = ""
+        self._score_meta: str = ""
 
     def compose(self) -> ComposeResult:
         yield Static(id="score")
-        yield Static(id="tabs")
-        with Horizontal():
+        yield TabBar(id="tabs")
+        with Horizontal(id="workspace"):
             yield CockpitTable(id="table", cursor_type="row", zebra_stripes=True, cell_padding=1)
             with VerticalScroll(id="detail-pane"):
                 yield Static(id="detail")
@@ -732,6 +1092,7 @@ class JobCockpitApp(App[None]):
         table.clear()
         table.highlighted_row_keys.clear()
         table.opened_row_keys.clear()
+        table.cell_styles.clear()
         in_dismissed_view = TABS[self.tab_idx] == "DISMISSED"
         self.marked &= {r["dedup_key"] for r in self.rows}
         table.marked_row_keys = set(self.marked)
@@ -749,6 +1110,8 @@ class JobCockpitApp(App[None]):
             opened = bool(r.get("opened_at"))
             if opened:
                 table.opened_row_keys.add(r["dedup_key"])
+            for col_key, cell_style in _row_cell_styles(r, tracking).items():
+                table.cell_styles[(r["dedup_key"], col_key)] = cell_style
             # Format Fit column: "…" if a saved job's dossier is pending/running, "4.2" if done, "!" if failed.
             # Unsaving leaves intel_status='pending', but the worker only claims saved jobs, so an
             # unsaved "…" would never resolve; show "—" instead.
@@ -791,6 +1154,11 @@ class JobCockpitApp(App[None]):
         date_indicator = f" | date:{self.date_filter}" if self.date_filter else ""
         date_indicator += f" | role:{self.title_role.role} ({len(self.rows)})" if self.title_role else ""
         counts = f"Applied: {b['applied_today']}/{DAILY_GOAL} today | Pos:{b['positive']}"
+        goal_color = "#34d399" if b["applied_today"] >= DAILY_GOAL else "#38bdf8"
+        counts_markup = (
+            f"[bold {goal_color}]Applied: {b['applied_today']}/{DAILY_GOAL}[/][#94a3b8] today[/]"
+            f" [#334155]│[/] [bold #34d399]Pos:{b['positive']}[/]"
+        )
         if summary:
             counts = (
                 f"Applied: {summary['total_applied']} | 7d: {summary['applied_7d']} | "
@@ -798,19 +1166,22 @@ class JobCockpitApp(App[None]):
                 f"Screens: {summary['mature_14d_screens']} / {summary['mature_14d_count']} mature "
                 f"({_pct(summary['mature_screen_rate_pct'])})"
             )
-        self._score_base = (
-            f"{counts}   "
-            f"[{label} | sheet:{self.segment or 'all'} | loc:{self.loc_query or 'any'}{date_indicator} | q:{self.search_query or 'none'}{jd_indicator}{sort_indicator}]"
+            counts_markup = f"[bold #38bdf8]{escape(counts)}[/]"
+        self._score_counts_markup = counts_markup
+        self._score_meta = (
+            f"[{label} | sheet:{self.segment or 'all'} | loc:{self.loc_query or 'any'}{date_indicator} "
+            f"| q:{self.search_query or 'none'}{jd_indicator}{sort_indicator}]"
         )
+        self._score_base = f"{counts}   {self._score_meta}"
         self._render_score(b)
         self._render_tabs()
         self._show(table.cursor_row)
 
     def _render_score(self, counts: dict[str, int]) -> None:
-        """Write the title bar: the cached filter/scoreboard text plus the live dossier counter.
+        """Write the title bar: daily goal/metrics, context metadata, dossier status, and mode pills.
 
         Contract: `counts` carries the keys from db.dossier_counts; zero parts are omitted.
-        Limits: relies on `_score_base` set by `_reload`; markup is escaped, so user input stays literal.
+        Limits: relies on `_score_counts_markup` and `_score_meta` set by `_reload`; user strings are escaped.
         """
         self._last_dossier_counts = {k: counts.get(k, 0) for k in DOSSIER_KEYS}
         parts = [
@@ -818,14 +1189,21 @@ class JobCockpitApp(App[None]):
             for n, word in zip(self._last_dossier_counts.values(), ("generating", "regenerating", "queued"))
             if n
         ]
-        dossiers = f"   [b]Dossiers:[/b] [yellow]{' · '.join(parts)}[/yellow]" if parts else "   [dim]Dossiers: idle[/dim]"
+        dossiers = (
+            f"   [bold #08101c on #fbbf24] Dossiers: {' · '.join(parts)} [/]"
+            if parts
+            else "   [#64748b]Dossiers: idle[/]"
+        )
         if self._visual_mode:
-            sel = f"   [reverse cyan] VISUAL ({len(self.marked)}) [/reverse cyan]"
+            sel = f"   [bold #08101c on #38bdf8] VISUAL ({len(self.marked)}) [/]"
         elif self.marked:
-            sel = f"   [cyan]{len(self.marked)} selected[/cyan]"
+            sel = f"   [bold #38bdf8]● {len(self.marked)} selected[/]"
         else:
             sel = ""
-        self.query_one("#score", Static).update(escape(self._score_base) + dossiers + sel)
+        layout_key, layout_label = LAYOUT_MODES[self._layout_idx]
+        layout_tag = f"   [#94a3b8 on #1e293b] {layout_label} [/]" if layout_key != "split" else ""
+        meta = f"   [#64748b]{escape(self._score_meta)}[/]" if self._score_meta else ""
+        self.query_one("#score", Static).update(self._score_counts_markup + meta + dossiers + sel + layout_tag)
 
     def _score_cell(self, r: dict[str, Any], tracking: bool) -> str:
         """Format the Score cell text, including the ★ saved and ● marked prefixes."""
@@ -1108,9 +1486,29 @@ class JobCockpitApp(App[None]):
         return self.rows[i] if 0 <= i < len(self.rows) else None
 
     def _show(self, index: int) -> None:
+        """Render the structured Flight Deck detail pane for the highlighted job (or an actionable empty state).
+
+        Contract:
+        - Preserves literal labels (`Match:`, `Matched Skills:`) relied on by downstream assertions.
+        - Escapes all user/scraped strings before inserting into Rich markup.
+
+        Limits: Horizontal divider width is fixed at 44 columns so it fits standard split panes cleanly.
+        """
         detail = self.query_one("#detail", Static)
         if not 0 <= index < len(self.rows):
-            detail.update("No jobs in this view.")
+            active = self._active_filter_tokens()
+            if active:
+                chips = "  ".join(f"[#08101c on #fbbf24] {escape(tok)} [/]" for tok in active)
+                detail.update(
+                    "[bold #f8fafc]No jobs match the current filters.[/]\n\n"
+                    f"[#94a3b8]Active filters:[/] {chips}\n\n"
+                    "[#64748b]Press [bold #38bdf8]C[/] to clear all filters, or [bold #38bdf8]f[/]/[bold #38bdf8]F[/] to switch tabs.[/]"
+                )
+            else:
+                detail.update(
+                    "[bold #f8fafc]No jobs in this view.[/]\n\n"
+                    "[#64748b]Press [bold #38bdf8]f[/]/[bold #38bdf8]F[/] (or click a tab above) to switch views.[/]"
+                )
             return
         r = self.rows[index]
         scored = score_job(
@@ -1124,13 +1522,45 @@ class JobCockpitApp(App[None]):
         matched = scored.matched
         highlighted_desc = highlight_jd(r["description"] or "", matched, self.rules)
 
-        notes_line = f"\n[b]Notes:[/b] {escape(r['notes'])}\n" if r.get("notes") else ""
-        fit_line = f" · [b]Fit:[/b] {r['fit_score']:.1f}/5.0" if r.get("fit_score") is not None else ""
-        match_line = ""
+        # 1. Hero header + status/warning badges
+        badges: list[str] = []
+        if r.get("is_saved"):
+            badges.append("[bold #08101c on #fbbf24] ★ SAVED [/]")
+        if r.get("opened_at"):
+            badges.append("[#94a3b8 on #1e293b] ↗ OPENED [/]")
+        if scored.disqualified_reason:
+            badges.append(f"[bold #08101c on #f87171] {escape(scored.disqualified_reason)} [/]")
+        if r.get("company_norm") in getattr(self, "_recent_applied", set()) and r.get("status") != "APPLIED":
+            badges.append("[bold #08101c on #fbbf24] APPLIED <30d [/]")
+        badge_str = ("  " + " ".join(badges)) if badges else ""
+
+        # 2. Color-coded scorecard strip (Score/Fit/Match on row 1; YOE/JD on row 2 to avoid dangling wrap dividers)
+        score_metrics: list[str] = []
+        if r.get("priority_score") is not None:
+            ps = r["priority_score"]
+            score_metrics.append(f"[#64748b]Score:[/] [bold {_score_color(ps)}]{ps:.0f}[/]")
+        if r.get("fit_score") is not None:
+            fs = r["fit_score"]
+            score_metrics.append(f"[#64748b]Fit:[/] [bold {_fit_color(fs)}]{fs:.1f}/5.0[/]")
         if r.get("match_score") is not None:
+            ms = r["match_score"]
             pen = r.get("seniority_penalty") or 0
-            pen_note = f" (pen {pen})" if pen else ""
-            match_line = f" · [b]Match:[/b] {r['match_score']:.0f}/100{pen_note}"
+            pen_note = f" [#f87171](pen {pen})[/]" if pen else ""
+            score_metrics.append(f"[#64748b]Match:[/] [bold {_match_color(ms)}]{ms:.0f}/100[/]{pen_note}")
+        meta_metrics: list[str] = []
+        if scored.required_yoe:
+            meta_metrics.append(f"[#64748b]YOE:[/] [#e2e8f0]{scored.required_yoe}+ yrs[/]")
+        jd_len = len((r["description"] or "").strip())
+        # Stub JDs get fetched from the posting when saved; flag them so it's no surprise.
+        if jd_len >= intel.MIN_JD_CHARS:
+            meta_metrics.append(f"[#64748b]JD:[/] [#34d399]{jd_len / 1000:.1f}k chars[/]")
+        else:
+            meta_metrics.append("[bold #f87171]JD: missing (fetched on save)[/]")
+        sep = "  [#334155]·[/]  "
+        metric_lines = [sep.join(group) for group in (score_metrics, meta_metrics) if group]
+        metrics_line = "\n".join(metric_lines)
+
+        # 3. Parse shadow matched skills + timing/source metadata
         raw_matched_skills = r.get("matched_skills")
         shadow_skills: list[str] = []
         if isinstance(raw_matched_skills, str) and raw_matched_skills.strip():
@@ -1143,7 +1573,7 @@ class JobCockpitApp(App[None]):
         elif isinstance(raw_matched_skills, list):
             shadow_skills = [str(s) for s in raw_matched_skills]
         shadow_skills_line = (
-            f"[b]Matched Skills:[/b] {escape(', '.join(shadow_skills) or '—')}\n"
+            f"[#64748b]Matched Skills:[/] [#34d399]{escape(', '.join(shadow_skills) or '—')}[/]\n"
             if r.get("match_score") is not None or shadow_skills
             else ""
         )
@@ -1155,34 +1585,33 @@ class JobCockpitApp(App[None]):
             ymd = raw_disc[:10].replace("-", "_")
             source_folder = f"results/{ymd[:7]}/{ymd}/"
 
-        timing_line = f"[b]Posted:[/b] {escape(posted_str)}" + (f" · [b]Discovered:[/b] {escape(disc_str)}" if disc_str else "")
-        source_line = f" · [b]Source:[/b] {escape(source_folder)}" if source_folder else ""
-        yoe_str = f" · [b]YOE:[/b] {scored.required_yoe}+ yrs" if scored.required_yoe else ""
-        disq_badge = f" [bold red]({scored.disqualified_reason})[/bold red]" if scored.disqualified_reason else ""
-        cooldown_badge = (
-            " [bold yellow][APPLIED <30d][/bold yellow]"
-            if r.get("company_norm") in getattr(self, "_recent_applied", set()) and r.get("status") != "APPLIED"
-            else ""
-        )
-        dossier_line = f"\n[b]Dossier:[/b] {escape(r['intel_path'])}" if r.get("intel_path") else ""
+        timing_parts = [f"[#64748b]Posted:[/] [#cbd5e1]{escape(posted_str)}[/]"]
+        if disc_str:
+            timing_parts.append(f"[#64748b]Seen:[/] [#94a3b8]{escape(disc_str)}[/]")
+        if source_folder:
+            timing_parts.append(f"[#64748b]Src:[/] [#94a3b8]{escape(source_folder)}[/]")
+        timing_line = "  [#334155]·[/]  ".join(timing_parts)
+
+        notes_line = f"[bold #fbbf24]Note:[/] [#fde68a]{escape(r['notes'])}[/]\n" if r.get("notes") else ""
+        dossier_line = f"\n[#64748b]Dossier:[/] [#94a3b8]{escape(r['intel_path'])}[/]" if r.get("intel_path") else ""
         timeline = self._timeline(r)
-        jd_len = len((r["description"] or "").strip())
-        # Stub JDs get fetched from the posting when saved; flag them so it's no surprise.
-        jd_badge = (
-            f" · [b]JD:[/b] {jd_len / 1000:.1f}k chars"
-            if jd_len >= intel.MIN_JD_CHARS
-            else " · [bold red]JD: missing (fetched on save)[/bold red]"
-        )
+        rule = "[#263248]────────────────────────────────────────────[/]"
+        jd_rule = "[#263248]──[/] [bold #94a3b8]Job Description[/] [#263248]─────────────────────────[/]"
+        matched_line = f"[#64748b]Matched:[/] [#38bdf8]{escape(', '.join(matched) or '—')}[/]"
 
         detail.update(
-            f"[b]{escape(r['title'])}[/b]{disq_badge}{cooldown_badge}\n{escape(r['company'])} — {escape(r['location'] or '')}{fit_line}{match_line}\n"
-            f"{timing_line}{source_line}{yoe_str}{jd_badge}\n"
+            f"[bold #f8fafc]{escape(r['title'])}[/]{badge_str}\n"
+            f"[bold #38bdf8]{escape(r['company'])}[/]  [#475569]·[/]  [#cbd5e1]{escape(r['location'] or 'Location unspecified')}[/]\n"
+            f"{metrics_line}\n"
+            f"{rule}\n"
+            f"{timing_line}\n"
             f"{notes_line}{timeline}"
-            f"[b]Matched:[/b] {escape(', '.join(matched) or '—')}\n"
+            f"{matched_line}\n"
             f"{shadow_skills_line}"
-            f"[b]URL:[/b] {escape(r['apply_url'])}\n"
-            f"[b]Resume:[/b] {escape(macos.posix_path(r['resume_path']))}"
+            f"[#64748b]URL:[/] [#94a3b8]{escape(r['apply_url'])}[/]\n"
+            f"[#64748b]Resume:[/] [#94a3b8]{escape(macos.posix_path(r['resume_path']))}[/]"
             f"{dossier_line}\n\n"
+            f"{jd_rule}\n"
             f"{highlighted_desc}"
         )
 
@@ -1198,14 +1627,17 @@ class JobCockpitApp(App[None]):
                 steps = fetch_job_transitions(con, r["dedup_key"])
         except Exception:
             return ""  # DB briefly locked by another process; the next highlight redraws it.
-        lines = [
-            f"  {(t['transitioned_at'] or '')[:16]}  opened"  # an open is an event, not a status change
-            if t["triggered_by"] == "tui-open"
-            else f"  {(t['transitioned_at'] or '')[:10]}  {shown(t['from_status']) or '—'} → {shown(t['to_status'])}  ({t['triggered_by']})"
-            + (f"  {t['notes']}" if t.get("notes") else "")
-            for t in steps
-        ]
-        return f"[b]Timeline:[/b]\n{escape(chr(10).join(lines))}\n" if lines else ""
+        lines: list[str] = []
+        for t in steps:
+            if t["triggered_by"] == "tui-open":
+                ts = escape((t["transitioned_at"] or "")[:16])
+                lines.append(f"  [#64748b]{ts}[/][#94a3b8]  opened[/]")
+            else:
+                ts = escape((t["transitioned_at"] or "")[:10])
+                step_text = f"{shown(t['from_status']) or '—'} → {shown(t['to_status'])}  ({t['triggered_by']})"
+                note_part = f"  [#fde68a]{escape(t['notes'])}[/]" if t.get("notes") else ""
+                lines.append(f"  [#64748b]{ts}[/]  [#cbd5e1]{escape(step_text)}[/]{note_part}")
+        return f"[#64748b]Timeline:[/]\n{chr(10).join(lines)}\n" if lines else ""
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if event.data_table.id == "table" and self._visual_mode and self._selection_anchor is not None:
@@ -2021,26 +2453,117 @@ class JobCockpitApp(App[None]):
     def _active_flags(self) -> list[str]:
         return [n for n, on in (("72h", self.f_72h), ("new-grad", self.f_new_grad), ("intern", self.f_intern)) if on]
 
+    def _active_filter_tokens(self) -> list[str]:
+        """Return all active filter labels (flags, field filters, and drilled-down role) in display order."""
+        filters = [*self._active_flags()]
+        filters += [
+            f"{k}:{v}"
+            for k, v in (
+                ("sheet", self.segment),
+                ("loc", self.loc_query),
+                ("q", self.search_query),
+                ("jd", self.jd_keywords),
+                ("date", self.date_filter),
+            )
+            if v
+        ]
+        if self.title_role:
+            filters.append(f"role:{self.title_role.role}")
+        return filters
+
+    def _select_tab(self, idx: int) -> None:
+        """Switch directly to tab `idx` (used by mouse clicks on TabBar); ignores out-of-range or no-op clicks."""
+        if 0 <= idx < len(TABS) and idx != self.tab_idx:
+            self.tab_idx = idx
+            self._reload(0)
+
     def action_cycle_filter(self, step: int = 1) -> None:
         """`f` moves to the next tab, `F` (step -1) to the previous one; both wrap around."""
         self.tab_idx = (self.tab_idx + step) % len(TABS)
         self._reload(0)
 
+    def action_clear_filters(self) -> None:
+        """Reset every active narrowing filter (`C`) and reload the current tab.
+
+        Contract:
+        - Clears boolean flags, text/date/segment filters, and any role drill-down.
+        - Preserves the active tab and sort column; notifies if nothing was active.
+        """
+        if not self._active_filter_tokens():
+            self.notify("No active filters to clear.", timeout=2)
+            return
+        self.f_72h = self.f_new_grad = self.f_intern = False
+        self.segment = self.loc_query = self.search_query = self.jd_keywords = self.date_filter = None
+        self.title_role = None
+        self._reload(0)
+        self.notify("Cleared all filters.", timeout=2)
+
+    def action_cycle_layout(self) -> None:
+        """Cycle the workspace split (`\\`): Split 65/35 → Wide JD 42/58 → Table only 100/0.
+
+        Contract:
+        - Swaps the layout CSS class on `#workspace`, refreshes the title column width, and updates the status bar.
+        """
+        workspace = self.query_one("#workspace", Horizontal)
+        workspace.remove_class("layout-wide", "layout-table")
+        self._layout_idx = (self._layout_idx + 1) % len(LAYOUT_MODES)
+        key, label = LAYOUT_MODES[self._layout_idx]
+        if key != "split":
+            workspace.add_class(f"layout-{key}")
+        table = self.query_one(CockpitTable)
+        self.call_after_refresh(lambda: table.adjust_title_width(table.size.width))
+        self._render_score(self._last_dossier_counts)
+        self.notify(f"Layout: {label}", timeout=2)
+
+    def action_help(self) -> None:
+        """Open the categorized keyboard shortcut and color-legend modal (`F1`)."""
+        self.push_screen(HelpModal())
+
     def _render_tabs(self) -> None:
-        """Row 1: every tab with its count under the current filters; row 2: the filters that narrow them."""
+        """Row 1: clickable stage tabs with counts; row 2: active filter pills + clear hint.
+
+        Contract:
+        - Records exact `(start, end)` column spans on `TabBar.tab_spans` matching `TABS`.
+        - Includes all active filter tokens in plain rendered text.
+        """
         tabs = Text()
-        for tab in TABS:
-            label = f" {TAB_LABELS[tab]} {self._tab_counts.get(tab, 0)} "
-            tabs.append(label, style="reverse bold" if tab == TABS[self.tab_idx] else "dim")
+        spans: list[tuple[int, int]] = []
+        col = 0
+        # 1. Render row 1 stage tabs and track click hitboxes
+        for idx, tab in enumerate(TABS):
+            count = self._tab_counts.get(tab, 0)
+            name = TAB_LABELS[tab]
+            start = col
+            if idx == self.tab_idx:
+                seg = f" {name} {count} "
+                tabs.append(seg, style="bold #08101c on #38bdf8")
+            elif count > 0:
+                seg = f" {name} {count} "
+                tabs.append(f" {name} ", style="#cbd5e1")
+                tabs.append(f"{count} ", style="#64748b")
+            else:
+                seg = f" {name} {count} "
+                tabs.append(seg, style="#475569")
+            col += len(seg)
+            spans.append((start, col))
             tabs.append(" ")
-        filters = [*self._active_flags()]
-        filters += [f"{k}:{v}" for k, v in (("sheet", self.segment), ("loc", self.loc_query), ("q", self.search_query),
-                                            ("jd", self.jd_keywords), ("date", self.date_filter)) if v]
-        if self.title_role:
-            filters.append(f"role:{self.title_role.role}")
-        tabs.append("\nFilters: ", style="dim")
-        tabs.append("  ".join(filters) if filters else "none", style="bold" if filters else "dim")
-        self.query_one("#tabs", Static).update(tabs)
+            col += 1
+
+        # 2. Render row 2 active filter pills (or dim "none")
+        filters = self._active_filter_tokens()
+        tabs.append("\nFilters: ", style="#64748b")
+        if filters:
+            for i, tok in enumerate(filters):
+                if i:
+                    tabs.append(" ")
+                tabs.append(f" {tok} ", style="bold #08101c on #fbbf24")
+            tabs.append("   [C] clear", style="#64748b")
+        else:
+            tabs.append("none", style="#475569")
+
+        tab_bar = self.query_one("#tabs", TabBar)
+        tab_bar.tab_spans = spans
+        tab_bar.update(tabs)
 
     def action_segment(self) -> None:
         with session(self.db_path) as con:
