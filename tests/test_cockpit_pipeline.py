@@ -1643,8 +1643,8 @@ def test_anchor_repo_path_heals_stale_username_symlink(tmp_path, monkeypatch):
     fake_docs = tmp_path / "docs"
     fake_docs.mkdir(parents=True, exist_ok=True)
     symlink_path = fake_docs / "jobspy-cockpit"
-    # Point symlink to non-existent /Users/alex path
-    symlink_path.symlink_to("/Users/alex/Documents/Apps/jobspy-cockpit")
+    # Point symlink to a guaranteed-nonexistent username path so the test never collides with the host user.
+    symlink_path.symlink_to("/Users/__nonexistent_stale_user__/Documents/Apps/jobspy-cockpit")
 
     monkeypatch.setattr(Path, "home", lambda: fake_home)
 

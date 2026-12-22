@@ -10,18 +10,13 @@ import subprocess
 import sys
 from typing import Any, Callable
 
-from rich.console import Group
+import duckdb
 from rich.markup import escape
-from rich.style import Style
-from rich.table import Table
 from rich.text import Text
-from textual import events
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.coordinate import Coordinate
-from textual.screen import ModalScreen
-from textual.widgets import DataTable, Footer, Input, Label, Markdown, Static
+from textual.containers import Horizontal, VerticalScroll
+from textual.widgets import DataTable, Footer, Static
 from textual.worker import Worker, WorkerState, get_current_worker
 
 from cockpit import autofill, drafts, exporters, intel, macos, prefill as prefill_mod, titles
@@ -58,6 +53,37 @@ from cockpit.db import (
 from cockpit.imap_sync import sync_gmail_statuses
 from cockpit.models import FunnelState
 from cockpit.normalizer import REPO_ROOT, highlight_jd, linkedin_referral_url, load_rules, render_outreach, resolve_resume, score_job
+from cockpit.tui_modals import (  # noqa: F401 - re-exported for caller compatibility
+    OPENED_MARK,
+    STAGES,
+    TIER_COLORS,
+    TITLES_AGY_TASK,
+    TRACKING_VIEWS,
+    AnswerModal,
+    FunnelModal,
+    HelpModal,
+    NoteModal,
+    StageMoveModal,
+    TitlesModal,
+    _pct,
+    apply_mode,
+    shown,
+)
+from cockpit.tui_widgets import (  # noqa: F401 - re-exported for caller compatibility
+    ALT_CLICK_SELECTS_RANGE,
+    COLUMNS,
+    COMPANY_CELL,
+    LAYOUT_MODES,
+    MODE_STYLES,
+    MUTED_CELL,
+    STATUS_STYLES,
+    CockpitTable,
+    TabBar,
+    _fit_color,
+    _match_color,
+    _row_cell_styles,
+    _score_color,
+)
 
 DOSSIER_KEYS = ("dossiers_generating", "dossiers_regenerating", "dossiers_pending")
 BULK_CONFIRM_OVER = 10  # marked jobs above this need a second G press
@@ -73,647 +99,6 @@ TAB_LISTS_STATUS: dict[str | None, set[str] | None] = {
     "APPLIED": {"APPLIED"}, "INTERVIEWS": set(POSITIVE), "CLOSED": {"SKIPPED", "REJECTED"},
     "DISMISSED": None, None: None,
 }
-
-COLUMNS: tuple[tuple[str, str, int], ...] = (
-    ("fit", "Fit", 6),
-    ("score", "Score", 8),
-    ("company", "Company", 18),
-    ("title", "Title", 34),
-    ("location", "Location", 14),
-    ("site", "Site", 8),
-    ("archetype", "Archetype", 14),
-    ("status", "Status", 8),
-    ("match", "Match", 6),
-)
-
-# Visual palette and semantic style maps for the Flight Deck TUI theme.
-LAYOUT_MODES: tuple[tuple[str, str], ...] = (
-    ("split", "Split 65/35"),
-    ("wide", "Wide JD 42/58"),
-    ("table", "Table only"),
-)
-STATUS_STYLES: dict[str, Style] = {
-    "NEW": Style(color="#38bdf8"),
-    "APPLIED": Style(color="#34d399"),
-    "OA_RECEIVED": Style(color="#fbbf24", bold=True),
-    "PHONE_SCREEN": Style(color="#fbbf24", bold=True),
-    "TECH_ROUND": Style(color="#fbbf24", bold=True),
-    "FINAL_ROUND": Style(color="#fbbf24", bold=True),
-    "OFFER": Style(color="#08101c", bgcolor="#34d399", bold=True),
-    "REFERRAL_HOLD": Style(color="#c084fc"),
-    "REFERRAL_STALE": Style(color="#f87171", bold=True),
-    "SKIPPED": Style(color="#f87171", dim=True),
-    "REJECTED": Style(color="#f87171", dim=True),
-}
-MODE_STYLES: dict[str, Style] = {
-    "Ref": Style(color="#34d399", bold=True),
-    "Tailored": Style(color="#38bdf8"),
-    "Base": Style(color="#94a3b8"),
-}
-MUTED_CELL = Style(color="#94a3b8")
-COMPANY_CELL = Style(color="#f1f5f9", bold=True)
-
-
-def _fit_color(val: float) -> str:
-    """Return hex color for a 0-5 AI fit score (green >=4.0, amber >=3.0, coral <3.0)."""
-    if val >= 4.0:
-        return "#34d399"
-    return "#fbbf24" if val >= 3.0 else "#f87171"
-
-
-def _score_color(val: float) -> str:
-    """Return hex color for a 0-100 rule priority score (green >=85, sky >=70, slate <70)."""
-    if val >= 85:
-        return "#34d399"
-    return "#38bdf8" if val >= 70 else "#94a3b8"
-
-
-def _match_color(val: float) -> str:
-    """Return hex color for a 0-100 shadow JD match score (green >=75, amber >=55, coral <55)."""
-    if val >= 75:
-        return "#34d399"
-    return "#fbbf24" if val >= 55 else "#f87171"
-
-
-def _row_cell_styles(r: dict[str, Any], tracking: bool) -> dict[str, Style]:
-    """Compute per-column foreground styles for one job row without mutating stored cell strings.
-
-    Contract:
-    - Returns a mapping from column key to Rich Style for every styled column in the row.
-    - Never raises on missing or None numeric fields; falls back to dim/muted styles.
-
-    Limits: Applied only on non-cursor, non-dismissed rows inside CockpitTable._render_cell.
-    """
-    styles: dict[str, Style] = {
-        "company": COMPANY_CELL,
-        "location": MUTED_CELL,
-        "site": MUTED_CELL,
-        "archetype": MUTED_CELL,
-    }
-    # 1. Fit (or Age in Applied/Interviews tracking views)
-    if tracking:
-        age = r.get("age_days")
-        if age is None:
-            styles["fit"] = Style(dim=True)
-        elif age <= 7:
-            styles["fit"] = Style(color="#34d399")
-        elif age <= 14:
-            styles["fit"] = Style(color="#fbbf24")
-        else:
-            styles["fit"] = Style(color="#f87171")
-    else:
-        fit_val = r.get("fit_score")
-        intel_st = r.get("intel_status")
-        if fit_val is not None:
-            styles["fit"] = Style(color=_fit_color(fit_val), bold=fit_val >= 4.0)
-        elif intel_st in ("pending", "running") and r.get("is_saved"):
-            styles["fit"] = Style(color="#fbbf24", bold=True)
-        elif intel_st == "failed":
-            styles["fit"] = Style(color="#f87171", bold=True)
-        else:
-            styles["fit"] = Style(dim=True)
-
-    # 2. Score (or Apply Mode in tracking views)
-    if tracking:
-        styles["score"] = MODE_STYLES.get(apply_mode(r), MUTED_CELL)
-    else:
-        pscore = r.get("priority_score")
-        if pscore is not None:
-            styles["score"] = Style(color=_score_color(pscore), bold=pscore >= 85 or bool(r.get("is_saved")))
-        else:
-            styles["score"] = MUTED_CELL
-
-    # 3. Status and shadow JD Match score
-    status_label = shown(r.get("status"))
-    if status_label in STATUS_STYLES:
-        styles["status"] = STATUS_STYLES[status_label]
-    match_val = r.get("match_score")
-    if match_val is not None:
-        styles["match"] = Style(color=_match_color(match_val), bold=match_val >= 75)
-    else:
-        styles["match"] = Style(dim=True)
-    return styles
-
-
-class NoteModal(ModalScreen[str | None]):
-    BINDINGS = [("escape", "cancel", "Cancel")]
-    DEFAULT_CSS = """
-    NoteModal { align: center middle; background: rgba(8, 12, 22, 0.72); }
-    #note-box { width: 64; height: auto; border: round #38bdf8; padding: 1 2; background: #151c2c; }
-    #note-box Label { color: #e2e8f0; padding-bottom: 1; }
-    """
-
-    def __init__(self, prompt: str = "Referral contact / note", initial_value: str | None = None) -> None:
-        super().__init__()
-        self.prompt = prompt
-        self.initial_value = initial_value or ""
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="note-box"):
-            yield Label(f"{self.prompt} (Enter to save, Esc to cancel)")
-            yield Input(value=self.initial_value, id="note")
-
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        self.dismiss(event.value)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-TITLES_AGY_TASK = (
-    "Read ./context.md (your instructions) and ./job.md (the input data) in full, then reply exactly "
-    "as context.md instructs. Do not run commands, write files, or ask questions."
-)
-TIER_COLORS = {"target": "green", "stretch": "yellow", "explore": "cyan", "out": "dim", titles.UNSORTED: "dim"}
-
-
-class TitlesModal(ModalScreen[Any]):
-    """Role breakdown of the current view.
-
-    Contract: dismisses with a RoleGroup (show only its jobs), "ALL" (clear the role filter),
-    "ASK" (ask the AI about this breakdown), "REGROUP" (rerun the AI), or None (close).
-    """
-
-    BINDINGS = [
-        Binding("escape", "close", "Close"),
-        Binding("x", "cycle_tier", "Tier filter"),
-        Binding("a", "ask", "Ask AI"),
-        Binding("r", "regroup", "Regroup"),
-        Binding("j", "down", "Down", show=False),
-        Binding("k", "up", "Up", show=False),
-    ]
-    DEFAULT_CSS = """
-    TitlesModal { align: center middle; background: rgba(8, 12, 22, 0.72); }
-    #titles-box { width: 90%; height: 90%; border: round #38bdf8; padding: 1 2; background: #151c2c; }
-    #titles-head { height: auto; padding: 0 0 1 0; }
-    #titles-table { height: 1fr; }
-    """
-
-    def __init__(self, groups: list[titles.RoleGroup], view_label: str) -> None:
-        super().__init__()
-        self.groups = groups
-        self.view_label = view_label
-        self.tier_idx = 0  # 0 = all tiers, else index into titles.TIERS + 1
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="titles-box"):
-            yield Static(id="titles-head")
-            yield DataTable(id="titles-table", cursor_type="row", zebra_stripes=True)
-
-    def on_mount(self) -> None:
-        table = self.query_one("#titles-table", DataTable)
-        table.add_column("Role", width=44, key="role")
-        table.add_column("Tier", width=9, key="tier")
-        table.add_column("Jobs", width=7, key="jobs")
-        table.add_column("%", width=6, key="pct")
-        table.add_column("Title variants", width=14, key="variants")
-        self._fill()
-        table.focus()
-
-    def _fill(self) -> None:
-        total = sum(g.count for g in self.groups) or 1
-        tier = None if self.tier_idx == 0 else titles.TIERS[self.tier_idx - 1]
-        shown = [g for g in self.groups if tier is None or g.tier == tier]
-        totals = titles.tier_totals(self.groups)
-        tier_line = " · ".join(f"[{TIER_COLORS[t]}]{t} {totals[t]}[/]" for t in titles.TIERS)
-        self.query_one("#titles-head", Static).update(
-            f"[b]Roles in view[/b] {escape(self.view_label)}: {total} jobs, {len(self.groups)} roles   {tier_line}\n"
-            f"[dim]showing: {tier or 'all tiers'} · Enter: show these jobs (full table, same titles together) · x: tier filter · a: ask AI · r: regroup · Esc: close[/dim]"
-        )
-        table = self.query_one("#titles-table", DataTable)
-        table.clear()
-        table.add_row("[b]All roles[/b] (every job, sorted role → title)", "", str(total), "100%", "", key="__all__")
-        for i, g in enumerate(shown):
-            color = TIER_COLORS.get(g.tier, "dim")
-            table.add_row(
-                escape(g.role), f"[{color}]{g.tier}[/]", str(g.count), f"{100 * g.count / total:.1f}%", str(len(g.titles)), key=str(i)
-            )
-        self._shown = shown
-
-    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        key = event.row_key.value
-        self.dismiss("ALL" if key == "__all__" else self._shown[int(key)])
-
-    def action_cycle_tier(self) -> None:
-        self.tier_idx = (self.tier_idx + 1) % (len(titles.TIERS) + 1)
-        self._fill()
-
-    def action_down(self) -> None:
-        self.query_one("#titles-table", DataTable).action_cursor_down()
-
-    def action_up(self) -> None:
-        self.query_one("#titles-table", DataTable).action_cursor_up()
-
-    def action_ask(self) -> None:
-        self.dismiss("ASK")
-
-    def action_regroup(self) -> None:
-        self.dismiss("REGROUP")
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-
-class AnswerModal(ModalScreen[None]):
-    BINDINGS = [Binding("escape", "close", "Close"), Binding("q", "close", "Close", show=False)]
-    DEFAULT_CSS = """
-    AnswerModal { align: center middle; background: rgba(8, 12, 22, 0.72); }
-    #answer-box { width: 80%; height: 85%; border: round #38bdf8; padding: 1 2; background: #151c2c; }
-    """
-
-    def __init__(self, question: str, answer: str) -> None:
-        super().__init__()
-        self.question, self.answer = question, answer
-
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(id="answer-box"):
-            yield Markdown(f"**Q:** {self.question}\n\n{self.answer}\n\n*Esc to close*")
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-
-# Views that track sent applications: there the Fit and Score columns show Age and Mode instead.
-def shown(status: str | None) -> str:
-    """The word the cockpit displays for a stored status or view name.
-
-    Contract: the stored value QUEUED (a scraped job nobody has acted on) is shown as NEW; every
-    other value is shown as stored. Display only: the database and all queries keep QUEUED.
-    """
-    return "NEW" if status == "QUEUED" else (status or "")
-
-
-OPENED_MARK = "↗"  # prefix on the Title of a job whose application page was already opened
-TRACKING_VIEWS = ("APPLIED", "INTERVIEWS")
-STAGES = (
-    FunnelState.OA_RECEIVED,
-    FunnelState.PHONE_SCREEN,
-    FunnelState.TECH_ROUND,
-    FunnelState.FINAL_ROUND,
-    FunnelState.OFFER,
-    FunnelState.REJECTED,
-)
-
-
-def apply_mode(row: dict[str, Any]) -> str:
-    """How a job was applied to: via a referral, with a tailored resume, or with the base resume.
-
-    Limits: "Tailored" means a tailored resume exists for the job, not proof that it was the file sent.
-    """
-    if row.get("had_referral"):
-        return "Ref"
-    return "Tailored" if row.get("tailored_resume_path") else "Base"
-
-
-def _pct(value: float | None) -> str:
-    return "—" if value is None else f"{value:.0f}%"
-
-
-class StageMoveModal(ModalScreen[FunnelState | None]):
-    """Pick the stage an application has reached: 1-6 chooses, Esc or q cancels."""
-
-    BINDINGS = [
-        *(Binding(str(n), f"pick({n})", stage.value, show=False) for n, stage in enumerate(STAGES, 1)),
-        Binding("escape", "close", "Cancel"),
-        Binding("q", "close", "Cancel", show=False),
-    ]
-    DEFAULT_CSS = """
-    StageMoveModal { align: center middle; background: rgba(8, 12, 22, 0.72); }
-    #stage-box { width: 46; height: auto; border: round #38bdf8; padding: 1 2; background: #151c2c; }
-    """
-
-    def __init__(self, company: str) -> None:
-        super().__init__()
-        self.company = company
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="stage-box"):
-            yield Label(f"Move {self.company} to:")
-            for n, stage in enumerate(STAGES, 1):
-                yield Label(f"  {n}  {stage.value}")
-            yield Label("Esc to cancel")
-
-    def action_pick(self, n: int) -> None:
-        self.dismiss(STAGES[n - 1])
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-
-class FunnelModal(ModalScreen[None]):
-    """Read-only table of weekly application cohorts (rows from db.weekly_funnel_cohorts)."""
-
-    BINDINGS = [Binding("escape", "close", "Close"), Binding("q", "close", "Close", show=False)]
-    DEFAULT_CSS = """
-    FunnelModal { align: center middle; background: rgba(8, 12, 22, 0.72); }
-    #funnel-box { width: 96; height: auto; max-height: 85%; border: round #38bdf8; padding: 1 2; background: #151c2c; }
-    #funnel-table { height: auto; }
-    """
-    HEADERS = ("Week", "Applied", "Tailored", "Ref", "Screen", "Tech", "Final", "Offer", "Mature 14d?", "Screen %")
-
-    def __init__(self, cohorts: list[dict[str, Any]]) -> None:
-        super().__init__()
-        self.cohorts = cohorts
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="funnel-box"):
-            yield Label("Weekly funnel by application week (Pacific). Screen % counts only applications 14+ days old. Esc to close")
-            yield DataTable(id="funnel-table", cursor_type="row", zebra_stripes=True)
-
-    def on_mount(self) -> None:
-        table = self.query_one("#funnel-table", DataTable)
-        table.add_columns(*self.HEADERS)
-        for c in self.cohorts:
-            mature = f"{c['mature_14d']}/{c['applied']}"
-            table.add_row(c["week"], *(str(c[k]) for k in ("applied", "tailored", "referral", "screen", "tech", "final", "offer")), mature, _pct(c["screen_pct"]))
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-
-class HelpModal(ModalScreen[None]):
-    """Categorized keyboard shortcut reference and color legend.
-
-    Contract:
-    - Displays all primary and secondary cockpit shortcuts grouped by workflow in an aligned grid.
-    - Dismisses with None on Esc, q, or F1.
-
-    Limits: Static reference table; keep in sync when adding new top-level bindings.
-    """
-
-    BINDINGS = [
-        Binding("escape", "close", "Close"),
-        Binding("q", "close", "Close", show=False),
-        Binding("f1", "close", "Close", show=False),
-    ]
-    DEFAULT_CSS = """
-    HelpModal { align: center middle; background: rgba(8, 12, 22, 0.76); }
-    #help-box {
-        width: 94;
-        max-width: 96%;
-        height: auto;
-        max-height: 92%;
-        border: round #38bdf8;
-        padding: 1 2;
-        background: #151c2c;
-        scrollbar-size: 1 1;
-        scrollbar-background: #151c2c;
-        scrollbar-color: #263248;
-        scrollbar-color-hover: #38bdf8;
-    }
-    """
-
-    SECTIONS: tuple[tuple[str, tuple[tuple[str, str, str, str], ...]], ...] = (
-        (
-            "Navigation & Layout",
-            (
-                ("j / k", "Move down / up", "d / u", "Half-page down / up"),
-                ("g g / G", "Jump to top / bottom", "J / K", "Scroll JD pane down / up"),
-                ("\\", "Cycle pane layout", "Click header", "Sort column (asc/desc/off)"),
-            ),
-        ),
-        (
-            "Triage & Multi-Select",
-            (
-                ("Space", "Toggle mark on row", "V", "Visual range select (j/k)"),
-                ("Shift+↑/↓", "Extend selection", "Cmd/Shift+Clk", "Toggle / range select"),
-                ("b / B", "Save job / Save view", "a / s / S", "Applied / Skip / Bulk skip"),
-                ("x / h / m", "Dismiss / Hold / Stage", "n / z / Esc", "Note / Undo / Clear marks"),
-            ),
-        ),
-        (
-            "Filtering & Views",
-            (
-                ("f / F / Click", "Next / prev / pick tab", "C", "Clear all active filters"),
-                ("? / / / w / D", "Search / Loc / JD / Date", "t / N / E", "72h / New grad / Intern"),
-                ("H / T", "Cycle sheet / AI Titles", "", ""),
-            ),
-        ),
-        (
-            "Application, Dossiers & System",
-            (
-                ("o / O", "Open apply (fg / bg)", "P / A", "Prefill URL / Autofill form"),
-                ("p / c", "Resume / Cover letter", "y / r", "Outreach / Referrals"),
-                ("i / e / I / M", "Dossier / Edit / Re-eval", "X / 1·2·3", "Open folder / Archetype"),
-                ("W / R / q", "Export xlsx / Sync / Quit", "F1", "Toggle this reference"),
-            ),
-        ),
-    )
-
-    def _build_renderable(self) -> Group:
-        """Assemble the aligned Rich grid of shortcut sections and score legend."""
-        items: list[Any] = [
-            Text("Job Cockpit — Keyboard Reference", style="bold #38bdf8"),
-            Text("─" * 86, style="#263248"),
-        ]
-        for heading, rows in self.SECTIONS:
-            items.append(Text(""))
-            items.append(Text(heading, style="bold #f8fafc"))
-            grid = Table.grid(padding=(0, 1))
-            grid.add_column(width=15, style="bold #38bdf8", no_wrap=True)
-            grid.add_column(width=30, style="#cbd5e1", no_wrap=True)
-            grid.add_column(width=15, style="bold #38bdf8", no_wrap=True)
-            grid.add_column(width=28, style="#cbd5e1", no_wrap=True)
-            for k1, d1, k2, d2 in rows:
-                grid.add_row(f" {k1}", d1, k2, d2)
-            items.append(grid)
-
-        legend = Text()
-        legend.append("\nScore Legend\n", style="bold #f8fafc")
-        legend.append(" ■ Strong ", style="bold #34d399")
-        legend.append("(Fit ≥4.0 · Score ≥85 · Match ≥75)   ", style="#94a3b8")
-        legend.append("■ Mid ", style="bold #fbbf24")
-        legend.append("(≥3.0 / ≥55)   ", style="#94a3b8")
-        legend.append("■ Low / Alert\n\n", style="bold #f87171")
-        legend.append("Press Esc, q, or F1 to close", style="#64748b")
-        items.append(legend)
-        return Group(*items)
-
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(id="help-box"):
-            yield Static(self._build_renderable())
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-
-class TabBar(Static):
-    """Two-row header displaying clickable stage tabs (row 1) and active filter pills (row 2).
-
-    Contract:
-    - Exposes `tab_spans` as `(start_x, end_x)` content columns matching `TABS` indices.
-    - Clicking inside a tab span on row 0 delegates to `app._select_tab(idx)`.
-
-    Limits: Assumes single-line wrapping for row 1; tabs pushed past narrow terminals are not clickable.
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.tab_spans: list[tuple[int, int]] = []
-
-    def on_click(self, event: events.Click) -> None:
-        if event.y != 0:
-            return
-        x = event.x - self.styles.padding.left
-        for idx, (lo, hi) in enumerate(self.tab_spans):
-            if lo <= x < hi:
-                if hasattr(self.app, "_select_tab"):
-                    self.app._select_tab(idx)
-                event.stop()
-                return
-
-
-# Windows Terminal keeps Shift-click for its own text selection, so Alt-click (reported as meta) ranges there.
-ALT_CLICK_SELECTS_RANGE = sys.platform == "win32"
-
-
-class CockpitTable(DataTable):
-    DEFAULT_CSS = """
-    CockpitTable {
-        background: #0d121d;
-        scrollbar-size: 1 1;
-        scrollbar-background: #0d121d;
-        scrollbar-color: #263248;
-        scrollbar-color-hover: #38bdf8;
-    }
-    CockpitTable > .datatable--header {
-        background: #182235;
-        color: #94a3b8;
-        text-style: bold;
-    }
-    CockpitTable > .datatable--header-hover {
-        background: #1f2c44;
-        color: #f8fafc;
-    }
-    CockpitTable > .datatable--odd-row {
-        background: #101624;
-    }
-    CockpitTable > .datatable--even-row {
-        background: #0d121d;
-    }
-    CockpitTable > .datatable--cursor {
-        background: #38bdf8;
-        color: #000000;
-        text-style: bold;
-    }
-    CockpitTable:focus > .datatable--cursor {
-        background: #38bdf8;
-        color: #000000;
-        text-style: bold;
-    }
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.highlighted_row_keys: set[Any] = set()
-        self.marked_row_keys: set[str] = set()
-        self.skipped_row_keys: set[str] = set()
-        self.opened_row_keys: set[Any] = set()  # jobs whose application page was already opened: dimmed
-        self.cell_styles: dict[tuple[Any, Any], Style] = {}
-        self._suppress_click_select: bool = False
-
-    def _next_live_row(self, step: int) -> int | None:
-        """Nearest row in `step` direction whose key is not skipped (dismissed); None at the edge."""
-        i = self.cursor_row + step
-        while 0 <= i < self.row_count:
-            if self.ordered_rows[i].key.value not in self.skipped_row_keys:
-                return i
-            i += step
-        return None
-
-    def action_cursor_down(self) -> None:
-        if (i := self._next_live_row(1)) is not None:
-            self.move_cursor(row=i)
-
-    def action_cursor_up(self) -> None:
-        if (i := self._next_live_row(-1)) is not None:
-            self.move_cursor(row=i)
-
-    def on_resize(self, event: Any) -> None:
-        self.adjust_title_width(event.size.width)
-
-    def adjust_title_width(self, total_width: int) -> None:
-        if not self.columns or "title" not in self.columns:
-            return
-        fixed_sum = sum(width for key, _, width in COLUMNS if key != "title")
-        padding_total = (len(self.columns) * 2) + 2
-        avail = total_width - fixed_sum - padding_total
-        new_width = max(34, avail)
-        col = self.columns["title"]
-        if col.width != new_width:
-            col.width = new_width
-            self.refresh(layout=True)
-
-    def _get_row_style(self, row_index: int, base_style: Style) -> Style:
-        style = super()._get_row_style(row_index, base_style)
-        if 0 <= row_index < len(self.ordered_rows):
-            row_key = self.ordered_rows[row_index].key
-            keys = (row_key, getattr(row_key, "value", None))
-            if any(k in self.opened_row_keys for k in keys):
-                style += Style(dim=True)
-            if row_key.value in self.marked_row_keys:
-                return style + Style(bgcolor="dark_blue")
-            if any(k in self.highlighted_row_keys for k in keys):
-                return style + Style(bgcolor="grey23")
-        return style
-
-    def _render_cell(
-        self,
-        row_index: int,
-        column_index: int,
-        base_style: Style,
-        width: int,
-        cursor: bool = False,
-        hover: bool = False,
-    ) -> Any:
-        """Apply per-cell semantic styles at render time while preserving raw string cell values.
-
-        Contract:
-        - Enhances `base_style` from `self.cell_styles[(row_key, col_key)]` for non-cursor, non-skipped body cells.
-        - Delegates directly to `DataTable._render_cell` so Textual's cell cache keys on the combined style.
-
-        Limits: Skips foreground overrides on cursor rows so cursor contrast stays uniform.
-        """
-        if not cursor and row_index >= 0 and column_index >= 0:
-            row_key = self._row_locations.get_key(row_index)
-            column_key = self._column_locations.get_key(column_index)
-            if (
-                row_key is not None
-                and column_key is not None
-                and row_key.value not in self.skipped_row_keys
-                and (extra := self.cell_styles.get((row_key.value, column_key.value))) is not None
-            ):
-                base_style = base_style + extra
-        return super()._render_cell(row_index, column_index, base_style, width, cursor=cursor, hover=hover)
-
-    def _post_selected_message(self) -> None:
-        if self._suppress_click_select:
-            self._suppress_click_select = False
-            return
-        super()._post_selected_message()
-
-    async def _on_click(self, event: events.Click) -> None:
-        """Handle Cmd/Ctrl-click toggle, Shift-click (Alt-click on Windows) range, and plain click anchor reset."""
-        meta = event.style.meta
-        if "row" in meta and "column" in meta:
-            row_index = meta["row"]
-            column_index = meta["column"]
-            if row_index >= 0 and self.show_cursor and self.cursor_type != "none":
-                shift = event.shift or (event.meta and ALT_CLICK_SELECTS_RANGE)
-                if event.meta or event.ctrl or shift:
-                    # Suppress DataTable._on_click's RowSelected (runs after us in MRO) when we move cursor_coordinate.
-                    self._suppress_click_select = True
-                    self.call_later(setattr, self, "_suppress_click_select", False)
-                    if hasattr(self.app, "_handle_row_click_select"):
-                        self.app._handle_row_click_select(
-                            row_index, shift=shift, toggle=bool(event.ctrl or (event.meta and not shift))
-                        )
-                    self.cursor_coordinate = Coordinate(row_index, column_index)
-                    self._scroll_cursor_into_view(animate=True)
-                    event.stop()
-                    return
-                if hasattr(self.app, "_handle_plain_row_click"):
-                    self.app._handle_plain_row_click(row_index)
 
 
 AUTOFILL_PROFILE_DIR = (
@@ -822,7 +207,8 @@ class JobCockpitApp(App[None]):
         Binding("shift+v", "visual_mode", "Visual", show=False),
         Binding("shift+down", "select_shift(1)", "Select ↓", show=False),
         Binding("shift+up", "select_shift(-1)", "Select ↑", show=False),
-        Binding("escape", "clear_marks", "Clear marks", show=False),
+        Binding("escape", "clear_marks", "Clear marks", show=False, priority=True),
+        Binding("ctrl+g", "clear_marks", "Clear marks", show=False, priority=True),
         Binding("o", "stage(False)", "Open"),
         Binding("O", "stage(True)", "Open bg", show=False),
         Binding("b", "toggle_save", "Save"),
@@ -851,7 +237,7 @@ class JobCockpitApp(App[None]):
         Binding("D", "filter_date", "Date", show=False),
         Binding("w", "filter_jd_keywords", "JD Words", show=False),
         Binding("T", "titles", "Titles"),
-        Binding("escape", "cancel_titles", "Cancel grouping", show=False),
+        Binding("escape", "cancel_titles", "Cancel grouping", show=False, priority=True),
         # --- Application & Docs ---
         Binding("p", "preview", "Preview", show=False),
         Binding("P", "prefill", "Prefill", show=False),
@@ -938,6 +324,8 @@ class JobCockpitApp(App[None]):
         self._layout_idx: int = 0  # index into LAYOUT_MODES (split, wide JD, table-only)
         self._score_counts_markup: str = ""
         self._score_meta: str = ""
+        self._detail_cache: dict[str, str] = {}
+        self._timeline_cache: dict[str, str] = {}
 
     def compose(self) -> ComposeResult:
         yield Static(id="score")
@@ -1081,6 +469,8 @@ class JobCockpitApp(App[None]):
             self._recent_applied = recent_applied_companies(con, days=30)
             b = scoreboard(con)
             summary = applied_summary(con) if tracking else None
+        self._detail_cache.clear()
+        self._timeline_cache.clear()
         self._view_rows = self.rows
         if self.title_role is not None:
             keep = self.title_role.titles
@@ -1226,7 +616,7 @@ class JobCockpitApp(App[None]):
                 if key in table.skipped_row_keys:
                     cell = Text(cell, style="dim")
                 table.update_cell(key, "score", cell)
-        table.refresh()
+        table.invalidate_render_cache()
         self._render_score(self._last_dossier_counts)
 
     def _select_range(self, start_row: int, end_row: int, *, clear: bool = True) -> None:
@@ -1289,33 +679,38 @@ class JobCockpitApp(App[None]):
         self.run_worker(self._poll_dossiers_worker, thread=True, group="dossier-poll", exclusive=True, exit_on_error=False)
 
     def _poll_dossiers_worker(self) -> None:
-        """Reload only when counts changed, so dossiers generated by another process (e.g. `cockpit intel`) show up."""
+        """Reload only when counts changed, so dossiers generated by another process (e.g. `cockpit intel`) show up.
+
+        Contract:
+        - Uses one short-lived DB session to check both dossier counts and pending autofill jobs.
+        - Returns silently on DuckDB lock/IO errors so the next poll tick retries cleanly.
+        """
+        waiting_keys = list(self._autofill_waiting)
+        ready_statuses: list[tuple[str, str]] = []
         try:
             with session(self.db_path) as con:
                 counts = dossier_counts(con)
-        except Exception:
+                for key in waiting_keys:
+                    row = get_job(con, key)
+                    status = row.get("intel_status") if row else "failed"
+                    if status in ("done", "failed"):
+                        ready_statuses.append((key, status))
+        except duckdb.Error:
             return  # DB briefly locked by another process; try again next tick.
         if counts != self._last_dossier_counts:
             self.call_from_thread(self._on_dossier_change)
-        # Jobs whose form is waiting on a dossier: open the finished ones, report the failed.
-        for key in list(self._autofill_waiting):
-            try:
-                with session(self.db_path) as con:
-                    row = get_job(con, key)
-            except Exception:
-                return
-            status = row.get("intel_status") if row else "failed"
-            if status in ("done", "failed"):
-                self.call_from_thread(self._autofill_ready, key, status)
+        for key, status in ready_statuses:
+            self.call_from_thread(self._autofill_ready, key, status)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """App keys stay inert while a pop-up is open, so e.g. `s` in the Titles table never skips
-        the job behind it. Pop-ups own their keys through their own BINDINGS."""
+        """Gate app-level keys so modals own Esc/shortcuts and Esc prioritizes canceling grouping over clearing marks."""
+        if len(self.screen_stack) > 1:
+            return action == "quit"
         if action == "cancel_titles":
             return self._titles_cancel is not None
-        if action == "clear_marks" and self._titles_cancel is not None:
-            return False  # Esc belongs to the grouping cancel while it runs
-        return len(self.screen_stack) == 1 or action == "quit"
+        if action == "clear_marks":
+            return self._titles_cancel is None and bool(self.marked or self._visual_mode)
+        return True
 
     # ---- Titles view: AI role breakdown of the current view ----
 
@@ -1511,6 +906,10 @@ class JobCockpitApp(App[None]):
                 )
             return
         r = self.rows[index]
+        cache_key = r["dedup_key"]
+        if (cached := self._detail_cache.get(cache_key)) is not None:
+            detail.update(cached)
+            return
         scored = score_job(
             r["title"],
             r["description"] or "",
@@ -1599,7 +998,7 @@ class JobCockpitApp(App[None]):
         jd_rule = "[#263248]──[/] [bold #94a3b8]Job Description[/] [#263248]─────────────────────────[/]"
         matched_line = f"[#64748b]Matched:[/] [#38bdf8]{escape(', '.join(matched) or '—')}[/]"
 
-        detail.update(
+        rendered = (
             f"[bold #f8fafc]{escape(r['title'])}[/]{badge_str}\n"
             f"[bold #38bdf8]{escape(r['company'])}[/]  [#475569]·[/]  [#cbd5e1]{escape(r['location'] or 'Location unspecified')}[/]\n"
             f"{metrics_line}\n"
@@ -1614,6 +1013,8 @@ class JobCockpitApp(App[None]):
             f"{jd_rule}\n"
             f"{highlighted_desc}"
         )
+        self._detail_cache[cache_key] = rendered
+        detail.update(rendered)
 
     def _timeline(self, r: dict[str, Any]) -> str:
         """Markup for a job's status history (date, change, who made it, note), or "" if it has none.
@@ -1622,10 +1023,13 @@ class JobCockpitApp(App[None]):
         """
         if r.get("status") == FunnelState.QUEUED.value and not r.get("opened_at"):
             return ""
+        key = r["dedup_key"]
+        if (cached := self._timeline_cache.get(key)) is not None:
+            return cached
         try:
             with session(self.db_path) as con:
-                steps = fetch_job_transitions(con, r["dedup_key"])
-        except Exception:
+                steps = fetch_job_transitions(con, key)
+        except duckdb.Error:
             return ""  # DB briefly locked by another process; the next highlight redraws it.
         lines: list[str] = []
         for t in steps:
@@ -1637,7 +1041,9 @@ class JobCockpitApp(App[None]):
                 step_text = f"{shown(t['from_status']) or '—'} → {shown(t['to_status'])}  ({t['triggered_by']})"
                 note_part = f"  [#fde68a]{escape(t['notes'])}[/]" if t.get("notes") else ""
                 lines.append(f"  [#64748b]{ts}[/]  [#cbd5e1]{escape(step_text)}[/]{note_part}")
-        return f"[#64748b]Timeline:[/]\n{chr(10).join(lines)}\n" if lines else ""
+        result = f"[#64748b]Timeline:[/]\n{chr(10).join(lines)}\n" if lines else ""
+        self._timeline_cache[key] = result
+        return result
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if event.data_table.id == "table" and self._visual_mode and self._selection_anchor is not None:
@@ -1751,6 +1157,8 @@ class JobCockpitApp(App[None]):
         with session(self.db_path) as con:
             record_open(con, key)
         job["opened_at"] = job.get("opened_at") or "just now"
+        self._detail_cache.pop(key, None)
+        self._timeline_cache.pop(key, None)
         table = self.query_one(CockpitTable)
         table.opened_row_keys.add(key)
         table.update_cell(key, "title", f"{OPENED_MARK} {job['title']}")
@@ -2054,21 +1462,29 @@ class JobCockpitApp(App[None]):
     def _save_jobs(self, jobs: list[dict[str, Any]]) -> int:
         """Save every not-yet-saved job, write its stubs, and queue its dossier; returns how many were saved.
 
-        Limits: never unsaves; one index rebuild for the whole batch.
+        Contract:
+        - Uses one DB session for all saves and the single index rebuild, then kicks the intel worker.
+        - Stops early if stub directory creation fails on disk; never unsaves already-saved jobs.
         """
+        unsaved = [job for job in jobs if not job.get("is_saved")]
+        if not unsaved:
+            return 0
         saved = 0
-        for job in jobs:
-            if job.get("is_saved"):
-                continue
-            job_folder = intel.job_folder_path(job, self.export_dir)
-            with session(self.db_path) as con:
-                toggle_saved(con, job["dedup_key"], intel_path=str(job_folder / "05_interview_dossier.md"), folder_path=str(job_folder))
-            if not self._write_job_stubs(job):
-                break
-            saved += 1
-        if saved:
-            with session(self.db_path) as con:
+        with session(self.db_path) as con:
+            for job in unsaved:
+                job_folder = intel.job_folder_path(job, self.export_dir)
+                toggle_saved(
+                    con,
+                    job["dedup_key"],
+                    intel_path=str(job_folder / "05_interview_dossier.md"),
+                    folder_path=str(job_folder),
+                )
+                if not self._write_job_stubs(job):
+                    break
+                saved += 1
+            if saved:
                 intel.rebuild_index(con, self.export_dir)
+        if saved:
             self._kick_intel()
         return saved
 
@@ -2268,6 +1684,7 @@ class JobCockpitApp(App[None]):
         self._select_range(self._selection_anchor, table.cursor_row, clear=True)
 
     def action_clear_marks(self) -> None:
+        """Exit visual mode and clear all marked rows (`Esc` or `Ctrl+G`)."""
         changed = bool(self.marked or self._visual_mode)
         self._visual_mode = False
         self._selection_anchor = None
@@ -2275,6 +1692,7 @@ class JobCockpitApp(App[None]):
             self.marked.clear()
         if changed:
             self._sync_marks_to_table()
+            self.notify("Selection cleared.", timeout=2)
 
     def action_dismiss(self) -> None:
         """Marked rows (or the cursor row) become dismissed; if all already are, they are restored instead."""
@@ -2645,7 +2063,7 @@ class JobCockpitApp(App[None]):
                 rows = con.execute(
                     "SELECT dedup_key, intel_status, intel_path FROM jobs_master WHERE is_saved AND intel_status IS NOT NULL"
                 ).fetchall()
-        except Exception:
+        except duckdb.Error:
             return  # DB briefly locked; the next progress signal catches up.
         for key, status, path in rows:
             if status in ("pending", "running"):

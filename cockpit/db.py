@@ -51,7 +51,7 @@ def resolve_db_path(given: Path | str | None = None) -> Path:
                     main_db = main_repo / "data" / "job_funnel.duckdb"
                     if main_db.exists() or not (REPO_ROOT / "data" / "job_funnel.duckdb").exists():
                         return main_db.resolve()
-        except Exception:
+        except OSError:
             pass
 
     return (REPO_ROOT / "data" / "job_funnel.duckdb").resolve()
@@ -174,12 +174,48 @@ _INSERT_COLS = (
 _TS_COLS = ("discovered_at", "applied_at", "last_updated_at", "saved_at", "intel_updated_at", "last_verified_at")
 _TS_AS_TEXT = f"* EXCLUDE ({', '.join(_TS_COLS)}), " + ", ".join(f"{c}::VARCHAR AS {c}" for c in _TS_COLS)
 LOCK_RETRIES, LOCK_WAIT_S = 10, 0.2
+# Tracks DB files whose SCHEMA DDL has already run in this process: resolved path -> (dev, ino, birthtime_ns).
+_INITIALIZED_DBS: dict[Path, tuple[int, int, int]] = {}
+# Expected `jobs_master` columns learned on first SCHEMA run so dropped/missing columns still trigger migration.
+_EXPECTED_JOB_COLUMNS: frozenset[str] = frozenset()
 
 
-def connect(path: Path | None = None) -> duckdb.DuckDBPyConnection:
-    """Waits up to LOCK_RETRIES x LOCK_WAIT_S for another process's short session to finish."""
+def _db_file_identity(path: Path) -> tuple[int, int, int] | None:
+    """Return a stable filesystem identity tuple for `path`, or None if the file does not exist yet."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, getattr(st, "st_birthtime_ns", 0))
+
+
+def _jobs_master_columns(con: duckdb.DuckDBPyConnection) -> frozenset[str]:
+    """Read `jobs_master` column names from DuckDB's in-memory catalog (read-only, no table scan)."""
+    rows = con.execute("SELECT column_name FROM duckdb_columns() WHERE table_name = 'jobs_master'").fetchall()
+    return frozenset(r[0] for r in rows)
+
+
+def reset_schema_cache() -> None:
+    """Clear the per-process schema-initialization cache (useful for tests that recreate DB files)."""
+    _INITIALIZED_DBS.clear()
+
+
+def connect(path: Path | None = None, *, force_init: bool = False) -> duckdb.DuckDBPyConnection:
+    """Open a DuckDB connection, retrying lock contention and running SCHEMA DDL only when needed.
+
+    Contract:
+    - Retries `duckdb.IOException` lock errors up to `LOCK_RETRIES` times (`LOCK_WAIT_S` between tries).
+    - Skips `SCHEMA` when the DB file identity is cached and `jobs_master` still has all expected columns.
+    - Runs `SCHEMA` on first open, `:memory:`, `force_init=True`, file replacement, or missing columns.
+
+    Limits: Catalog check verifies `jobs_master` columns only; `force_init=True` forces full DDL.
+    """
+    global _EXPECTED_JOB_COLUMNS
     path = path or DB_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
+    is_memory = str(path) == ":memory:"
+    if not is_memory:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    # 1. Open connection with bounded lock retries
     for attempt in range(LOCK_RETRIES + 1):
         try:
             con = duckdb.connect(str(path))
@@ -189,7 +225,22 @@ def connect(path: Path | None = None) -> duckdb.DuckDBPyConnection:
             if not busy or attempt == LOCK_RETRIES:
                 raise
             time.sleep(LOCK_WAIT_S)
+    # 2. Skip DDL/UPDATE migration when file identity matches and catalog still has every expected column
+    if not is_memory and not force_init and _EXPECTED_JOB_COLUMNS:
+        resolved = path.resolve()
+        file_id = _db_file_identity(resolved)
+        if file_id is not None and _INITIALIZED_DBS.get(resolved) == file_id:
+            if _EXPECTED_JOB_COLUMNS.issubset(_jobs_master_columns(con)):
+                return con
+    # 3. Execute SCHEMA and record file identity + expected column set
     con.execute(SCHEMA)
+    if not _EXPECTED_JOB_COLUMNS:
+        _EXPECTED_JOB_COLUMNS = _jobs_master_columns(con)
+    if not is_memory:
+        resolved = path.resolve()
+        new_id = _db_file_identity(resolved)
+        if new_id is not None:
+            _INITIALIZED_DBS[resolved] = new_id
     return con
 
 

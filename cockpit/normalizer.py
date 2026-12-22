@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
 import re
@@ -27,14 +28,47 @@ def _deep_merge(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, 
     return merged
 
 
+# mtime-keyed cache for parsed scoring rules: (resolved_base, base_mtime_ns, resolved_local, local_mtime_ns) -> dict.
+_RULES_CACHE: dict[tuple[Path, int, Path | None, int | None], dict[str, Any]] = {}
+
+
+def _stat_mtime_ns(p: Path | None) -> int | None:
+    """Return nanosecond mtime for an existing file, or None if missing."""
+    if p is None:
+        return None
+    try:
+        return p.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def load_rules(path: Path = RULES_PATH, local_path: Path | None = None) -> dict[str, Any]:
-    with path.open("rb") as f:
-        rules = tomllib.load(f)
+    """Load and deep-merge scoring rules TOML with an mtime-keyed cache.
+
+    Contract:
+    - Returns a fresh deep copy of the merged rules dict so caller mutations never poison the cache.
+    - Automatically invalidates whenever the base or local override file mtime changes (or appears/disappears).
+
+    Limits: Raises FileNotFoundError / tomllib.TOMLDecodeError if `path` is missing or malformed.
+    """
+    base = path.resolve()
     override_file = local_path if local_path is not None else (LOCAL_RULES_PATH if path == RULES_PATH else None)
-    if override_file is not None and override_file.exists():
-        with override_file.open("rb") as lf:
+    override = override_file.resolve() if override_file is not None else None
+    key = (base, base.stat().st_mtime_ns, override, _stat_mtime_ns(override))
+    cached = _RULES_CACHE.get(key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+
+    with base.open("rb") as f:
+        rules = tomllib.load(f)
+    if override is not None and override.exists():
+        with override.open("rb") as lf:
             rules = _deep_merge(rules, tomllib.load(lf))
-    return rules
+    # Keep cache bounded to recent path/mtime entries (prevents unbounded growth in tests).
+    if len(_RULES_CACHE) > 32:
+        _RULES_CACHE.clear()
+    _RULES_CACHE[key] = rules
+    return copy.deepcopy(rules)
 
 
 def _squash(text: str) -> str:
