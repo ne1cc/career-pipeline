@@ -668,6 +668,20 @@ def set_resume_archetype(con: duckdb.DuckDBPyConnection, dedup_key: str, archety
     )
 
 
+# Washington state: the DC spellings are removed before looking for "WA" / "Washington".
+_DC = r"\bwashington,?\s*(d\.?c\b\.?|district of columbia)"
+_WA = r"\b(wa|washington)\b"
+
+
+def wa_first(location: str) -> str:
+    """Lead a multi-city location with its Washington-state entry, so the WA filter's match is visible."""
+    parts = [p.strip(" \t•") for p in re.split(r"[;|]", location) if p.strip(" \t•")]
+    for part in parts:
+        if re.search(_WA, re.sub(_DC, "", part, flags=re.I), re.I):
+            return part if len(parts) == 1 else f"{part} +{len(parts) - 1}"
+    return location
+
+
 _INTERN_SQL = "is_internship = TRUE AND (is_open IS NULL OR is_open = TRUE) AND (undergrad_only IS NULL OR undergrad_only = FALSE)"
 _NEW_GRAD_SQL = (
     "NOT is_internship AND (is_open IS NULL OR is_open = TRUE) "
@@ -755,12 +769,12 @@ def _job_filter(
     if location and status != "SAVED":
         loc_q = location.strip().lower()
         if loc_q == "wa":
-            # Word-boundary WA / Washington state match, excluding Washington, DC / D.C.
+            # Any listed city may match; a posting that lists excluded states does not offer WA.
             clauses.append(
-                "(regexp_matches(COALESCE(location, ''), '(?i)\\bWA\\b') "
-                "OR (regexp_matches(COALESCE(location, ''), '(?i)\\bwashington\\b') "
-                "AND NOT regexp_matches(COALESCE(location, ''), '(?i)\\bwashington,?\\s*d\\.?c\\.?\\b')))"
+                "(regexp_matches(regexp_replace(COALESCE(location, ''), ?, '', 'gi'), ?, 'i') "
+                "AND NOT regexp_matches(COALESCE(location, ''), 'excluded', 'i'))"
             )
+            params += [_DC, _WA]
         else:
             clauses.append("(lower(COALESCE(location, '')) LIKE ? OR (is_remote AND ? = 'remote'))")
             params += [f"%{loc_q}%", loc_q]
