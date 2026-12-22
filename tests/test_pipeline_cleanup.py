@@ -113,3 +113,26 @@ def test_dedup_prefers_non_linkedin_ats_url_within_batch_and_on_conflict(tmp_pat
         jobs_after = {r["company_norm"]: r for r in db.fetch_jobs(con)}
         assert jobs_after["microsoft"]["apply_url"] == "https://careers.microsoft.com/us/en/job/555"
         assert jobs_after["microsoft"]["site"] == "ats"
+
+
+def test_wa_filter_ignores_spelled_out_dc_and_postings_that_exclude_wa(tmp_path):
+    locations = {
+        "DCLong": "Costa Mesa, California; Washington, District of Columbia",
+        "Excluded": "Stafford, Virginia. States excluded from this job ad: CA, VA, WA",
+        "Both": "Washington, DC; Seattle, Washington",
+    }
+    path = tmp_path / "funnel.duckdb"
+    rows = [
+        {"id": c, "site": "ats", "title": "SWE", "company": c, "location": loc, "job_url": f"https://e.com/{c}"}
+        for c, loc in locations.items()
+    ]
+    with db.session(path) as con:
+        db.upsert_jobspy_frame(con, pd.DataFrame(rows))
+        assert [r["company"] for r in db.fetch_jobs(con, location="wa")] == ["Both"]
+
+
+def test_wa_city_is_shown_first_for_multi_city_postings():
+    assert db.wa_first("San Francisco, CA | New York City, NY | Seattle, WA") == "Seattle, WA +2"
+    assert db.wa_first("Washington, DC; Sunnyvale, CA; • Bellevue, WA") == "Bellevue, WA +2"
+    assert db.wa_first("Seattle, WA") == "Seattle, WA"
+    assert db.wa_first("Remote, US") == "Remote, US"

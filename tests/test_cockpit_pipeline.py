@@ -148,10 +148,10 @@ def test_notify_macos(calls, monkeypatch):
 def test_tmux_cache_updates_on_transition(db_path):
     with db.session(db_path) as con:
         db.upsert_jobspy_frame(con, frame({}))
-        assert db.TMUX_CACHE.read_text() == "#[fg=green]Jobs: 0/15#[default] | New:1 (72h:1) | H:0\n"
+        assert db.TMUX_CACHE.read_text() == "New:1 (72h:1)\n"
         key = con.execute("SELECT dedup_key FROM jobs_master").fetchone()[0]
         db.transition_job_state(con, key, FunnelState.APPLIED, "test")
-    assert db.TMUX_CACHE.read_text() == "#[fg=green]Jobs: 1/15#[default] | New:0 (72h:0) | H:0\n"
+    assert db.TMUX_CACHE.read_text() == "New:0 (72h:0)\n"
 
 
 def test_y_copies_outreach_to_clipboard(db_path, calls):
@@ -1643,8 +1643,8 @@ def test_anchor_repo_path_heals_stale_username_symlink(tmp_path, monkeypatch):
     fake_docs = tmp_path / "docs"
     fake_docs.mkdir(parents=True, exist_ok=True)
     symlink_path = fake_docs / "jobspy-cockpit"
-    # Point symlink to non-existent /Users/alex path
-    symlink_path.symlink_to("/Users/alex/Documents/Apps/jobspy-cockpit")
+    # Point symlink to a guaranteed-nonexistent username path so the test never collides with the host user.
+    symlink_path.symlink_to("/Users/__nonexistent_stale_user__/Documents/Apps/jobspy-cockpit")
 
     monkeypatch.setattr(Path, "home", lambda: fake_home)
 

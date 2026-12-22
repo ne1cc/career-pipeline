@@ -10,16 +10,13 @@ import subprocess
 import sys
 from typing import Any, Callable
 
+import duckdb
 from rich.markup import escape
-from rich.style import Style
 from rich.text import Text
-from textual import events
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.coordinate import Coordinate
-from textual.screen import ModalScreen
-from textual.widgets import DataTable, Footer, Input, Label, Markdown, Static
+from textual.containers import Horizontal, VerticalScroll
+from textual.widgets import DataTable, Footer, Static
 from textual.worker import Worker, WorkerState, get_current_worker
 
 from cockpit import autofill, drafts, exporters, intel, macos, prefill as prefill_mod, titles
@@ -50,11 +47,43 @@ from cockpit.db import (
     set_resume_archetype,
     toggle_saved,
     transition_job_state,
+    wa_first,
     weekly_funnel_cohorts,
 )
 from cockpit.imap_sync import sync_gmail_statuses
 from cockpit.models import FunnelState
 from cockpit.normalizer import REPO_ROOT, highlight_jd, linkedin_referral_url, load_rules, render_outreach, resolve_resume, score_job
+from cockpit.tui_modals import (  # noqa: F401 - re-exported for caller compatibility
+    OPENED_MARK,
+    STAGES,
+    TIER_COLORS,
+    TITLES_AGY_TASK,
+    TRACKING_VIEWS,
+    AnswerModal,
+    FunnelModal,
+    HelpModal,
+    NoteModal,
+    StageMoveModal,
+    TitlesModal,
+    _pct,
+    apply_mode,
+    shown,
+)
+from cockpit.tui_widgets import (  # noqa: F401 - re-exported for caller compatibility
+    ALT_CLICK_SELECTS_RANGE,
+    COLUMNS,
+    COMPANY_CELL,
+    LAYOUT_MODES,
+    MODE_STYLES,
+    MUTED_CELL,
+    STATUS_STYLES,
+    CockpitTable,
+    TabBar,
+    _fit_color,
+    _match_color,
+    _row_cell_styles,
+    _score_color,
+)
 
 DOSSIER_KEYS = ("dossiers_generating", "dossiers_regenerating", "dossiers_pending")
 BULK_CONFIRM_OVER = 10  # marked jobs above this need a second G press
@@ -70,341 +99,6 @@ TAB_LISTS_STATUS: dict[str | None, set[str] | None] = {
     "APPLIED": {"APPLIED"}, "INTERVIEWS": set(POSITIVE), "CLOSED": {"SKIPPED", "REJECTED"},
     "DISMISSED": None, None: None,
 }
-
-COLUMNS: tuple[tuple[str, str, int], ...] = (
-    ("fit", "Fit", 6),
-    ("score", "Score", 8),
-    ("company", "Company", 18),
-    ("title", "Title", 34),
-    ("location", "Location", 14),
-    ("site", "Site", 8),
-    ("archetype", "Archetype", 14),
-    ("status", "Status", 8),
-    ("match", "Match", 6),
-)
-
-
-class NoteModal(ModalScreen[str | None]):
-    BINDINGS = [("escape", "cancel", "Cancel")]
-    DEFAULT_CSS = "NoteModal { align: center middle; } #note-box { width: 60; height: auto; border: round $accent; padding: 1 2; background: $surface; }"
-
-    def __init__(self, prompt: str = "Referral contact / note", initial_value: str | None = None) -> None:
-        super().__init__()
-        self.prompt = prompt
-        self.initial_value = initial_value or ""
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="note-box"):
-            yield Label(f"{self.prompt} (Enter to save, Esc to cancel)")
-            yield Input(value=self.initial_value, id="note")
-
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        self.dismiss(event.value)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-TITLES_AGY_TASK = (
-    "Read ./context.md (your instructions) and ./job.md (the input data) in full, then reply exactly "
-    "as context.md instructs. Do not run commands, write files, or ask questions."
-)
-TIER_COLORS = {"target": "green", "stretch": "yellow", "explore": "cyan", "out": "dim", titles.UNSORTED: "dim"}
-
-
-class TitlesModal(ModalScreen[Any]):
-    """Role breakdown of the current view.
-
-    Contract: dismisses with a RoleGroup (show only its jobs), "ALL" (clear the role filter),
-    "ASK" (ask the AI about this breakdown), "REGROUP" (rerun the AI), or None (close).
-    """
-
-    BINDINGS = [
-        Binding("escape", "close", "Close"),
-        Binding("x", "cycle_tier", "Tier filter"),
-        Binding("a", "ask", "Ask AI"),
-        Binding("r", "regroup", "Regroup"),
-        Binding("j", "down", "Down", show=False),
-        Binding("k", "up", "Up", show=False),
-    ]
-    DEFAULT_CSS = """
-    TitlesModal { align: center middle; }
-    #titles-box { width: 90%; height: 90%; border: round $accent; padding: 0 1; background: $surface; }
-    #titles-head { height: auto; padding: 0 0 1 0; }
-    #titles-table { height: 1fr; }
-    """
-
-    def __init__(self, groups: list[titles.RoleGroup], view_label: str) -> None:
-        super().__init__()
-        self.groups = groups
-        self.view_label = view_label
-        self.tier_idx = 0  # 0 = all tiers, else index into titles.TIERS + 1
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="titles-box"):
-            yield Static(id="titles-head")
-            yield DataTable(id="titles-table", cursor_type="row", zebra_stripes=True)
-
-    def on_mount(self) -> None:
-        table = self.query_one("#titles-table", DataTable)
-        table.add_column("Role", width=44, key="role")
-        table.add_column("Tier", width=9, key="tier")
-        table.add_column("Jobs", width=7, key="jobs")
-        table.add_column("%", width=6, key="pct")
-        table.add_column("Title variants", width=14, key="variants")
-        self._fill()
-        table.focus()
-
-    def _fill(self) -> None:
-        total = sum(g.count for g in self.groups) or 1
-        tier = None if self.tier_idx == 0 else titles.TIERS[self.tier_idx - 1]
-        shown = [g for g in self.groups if tier is None or g.tier == tier]
-        totals = titles.tier_totals(self.groups)
-        tier_line = " · ".join(f"[{TIER_COLORS[t]}]{t} {totals[t]}[/]" for t in titles.TIERS)
-        self.query_one("#titles-head", Static).update(
-            f"[b]Roles in view[/b] {escape(self.view_label)}: {total} jobs, {len(self.groups)} roles   {tier_line}\n"
-            f"[dim]showing: {tier or 'all tiers'} · Enter: show these jobs (full table, same titles together) · x: tier filter · a: ask AI · r: regroup · Esc: close[/dim]"
-        )
-        table = self.query_one("#titles-table", DataTable)
-        table.clear()
-        table.add_row("[b]All roles[/b] (every job, sorted role → title)", "", str(total), "100%", "", key="__all__")
-        for i, g in enumerate(shown):
-            color = TIER_COLORS.get(g.tier, "dim")
-            table.add_row(
-                escape(g.role), f"[{color}]{g.tier}[/]", str(g.count), f"{100 * g.count / total:.1f}%", str(len(g.titles)), key=str(i)
-            )
-        self._shown = shown
-
-    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        key = event.row_key.value
-        self.dismiss("ALL" if key == "__all__" else self._shown[int(key)])
-
-    def action_cycle_tier(self) -> None:
-        self.tier_idx = (self.tier_idx + 1) % (len(titles.TIERS) + 1)
-        self._fill()
-
-    def action_down(self) -> None:
-        self.query_one("#titles-table", DataTable).action_cursor_down()
-
-    def action_up(self) -> None:
-        self.query_one("#titles-table", DataTable).action_cursor_up()
-
-    def action_ask(self) -> None:
-        self.dismiss("ASK")
-
-    def action_regroup(self) -> None:
-        self.dismiss("REGROUP")
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-
-class AnswerModal(ModalScreen[None]):
-    BINDINGS = [Binding("escape", "close", "Close"), Binding("q", "close", "Close", show=False)]
-    DEFAULT_CSS = """
-    AnswerModal { align: center middle; }
-    #answer-box { width: 80%; height: 85%; border: round $accent; padding: 0 1; background: $surface; }
-    """
-
-    def __init__(self, question: str, answer: str) -> None:
-        super().__init__()
-        self.question, self.answer = question, answer
-
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(id="answer-box"):
-            yield Markdown(f"**Q:** {self.question}\n\n{self.answer}\n\n*Esc to close*")
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-
-# Views that track sent applications: there the Fit and Score columns show Age and Mode instead.
-def shown(status: str | None) -> str:
-    """The word the cockpit displays for a stored status or view name.
-
-    Contract: the stored value QUEUED (a scraped job nobody has acted on) is shown as NEW; every
-    other value is shown as stored. Display only: the database and all queries keep QUEUED.
-    """
-    return "NEW" if status == "QUEUED" else (status or "")
-
-
-OPENED_MARK = "↗"  # prefix on the Title of a job whose application page was already opened
-TRACKING_VIEWS = ("APPLIED", "INTERVIEWS")
-STAGES = (
-    FunnelState.OA_RECEIVED,
-    FunnelState.PHONE_SCREEN,
-    FunnelState.TECH_ROUND,
-    FunnelState.FINAL_ROUND,
-    FunnelState.OFFER,
-    FunnelState.REJECTED,
-)
-
-
-def apply_mode(row: dict[str, Any]) -> str:
-    """How a job was applied to: via a referral, with a tailored resume, or with the base resume.
-
-    Limits: "Tailored" means a tailored resume exists for the job, not proof that it was the file sent.
-    """
-    if row.get("had_referral"):
-        return "Ref"
-    return "Tailored" if row.get("tailored_resume_path") else "Base"
-
-
-def _pct(value: float | None) -> str:
-    return "—" if value is None else f"{value:.0f}%"
-
-
-class StageMoveModal(ModalScreen[FunnelState | None]):
-    """Pick the stage an application has reached: 1-6 chooses, Esc or q cancels."""
-
-    BINDINGS = [
-        *(Binding(str(n), f"pick({n})", stage.value, show=False) for n, stage in enumerate(STAGES, 1)),
-        Binding("escape", "close", "Cancel"),
-        Binding("q", "close", "Cancel", show=False),
-    ]
-    DEFAULT_CSS = "StageMoveModal { align: center middle; } #stage-box { width: 44; height: auto; border: round $accent; padding: 1 2; background: $surface; }"
-
-    def __init__(self, company: str) -> None:
-        super().__init__()
-        self.company = company
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="stage-box"):
-            yield Label(f"Move {self.company} to:")
-            for n, stage in enumerate(STAGES, 1):
-                yield Label(f"  {n}  {stage.value}")
-            yield Label("Esc to cancel")
-
-    def action_pick(self, n: int) -> None:
-        self.dismiss(STAGES[n - 1])
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-
-class FunnelModal(ModalScreen[None]):
-    """Read-only table of weekly application cohorts (rows from db.weekly_funnel_cohorts)."""
-
-    BINDINGS = [Binding("escape", "close", "Close"), Binding("q", "close", "Close", show=False)]
-    DEFAULT_CSS = """
-    FunnelModal { align: center middle; }
-    #funnel-box { width: 96; height: auto; max-height: 85%; border: round $accent; padding: 0 1; background: $surface; }
-    #funnel-table { height: auto; }
-    """
-    HEADERS = ("Week", "Applied", "Tailored", "Ref", "Screen", "Tech", "Final", "Offer", "Mature 14d?", "Screen %")
-
-    def __init__(self, cohorts: list[dict[str, Any]]) -> None:
-        super().__init__()
-        self.cohorts = cohorts
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="funnel-box"):
-            yield Label("Weekly funnel by application week (Pacific). Screen % counts only applications 14+ days old. Esc to close")
-            yield DataTable(id="funnel-table", cursor_type="row", zebra_stripes=True)
-
-    def on_mount(self) -> None:
-        table = self.query_one("#funnel-table", DataTable)
-        table.add_columns(*self.HEADERS)
-        for c in self.cohorts:
-            mature = f"{c['mature_14d']}/{c['applied']}"
-            table.add_row(c["week"], *(str(c[k]) for k in ("applied", "tailored", "referral", "screen", "tech", "final", "offer")), mature, _pct(c["screen_pct"]))
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-
-class CockpitTable(DataTable):
-    DEFAULT_CSS = """
-    CockpitTable > .datatable--cursor {
-        background: $block-cursor-background;
-        color: #000000;
-    }
-    CockpitTable:focus > .datatable--cursor {
-        background: $block-cursor-background;
-        color: #000000;
-    }
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.highlighted_row_keys: set[Any] = set()
-        self.marked_row_keys: set[str] = set()
-        self.skipped_row_keys: set[str] = set()
-        self.opened_row_keys: set[Any] = set()  # jobs whose application page was already opened: dimmed
-        self._suppress_click_select: bool = False
-
-    def _next_live_row(self, step: int) -> int | None:
-        """Nearest row in `step` direction whose key is not skipped (dismissed); None at the edge."""
-        i = self.cursor_row + step
-        while 0 <= i < self.row_count:
-            if self.ordered_rows[i].key.value not in self.skipped_row_keys:
-                return i
-            i += step
-        return None
-
-    def action_cursor_down(self) -> None:
-        if (i := self._next_live_row(1)) is not None:
-            self.move_cursor(row=i)
-
-    def action_cursor_up(self) -> None:
-        if (i := self._next_live_row(-1)) is not None:
-            self.move_cursor(row=i)
-
-    def on_resize(self, event: Any) -> None:
-        self.adjust_title_width(event.size.width)
-
-    def adjust_title_width(self, total_width: int) -> None:
-        if not self.columns or "title" not in self.columns:
-            return
-        fixed_sum = sum(width for key, _, width in COLUMNS if key != "title")
-        padding_total = (len(self.columns) * 2) + 2
-        avail = total_width - fixed_sum - padding_total
-        new_width = max(34, avail)
-        col = self.columns["title"]
-        if col.width != new_width:
-            col.width = new_width
-            self.refresh(layout=True)
-
-    def _get_row_style(self, row_index: int, base_style: Style) -> Style:
-        style = super()._get_row_style(row_index, base_style)
-        if 0 <= row_index < len(self.ordered_rows):
-            row_key = self.ordered_rows[row_index].key
-            keys = (row_key, getattr(row_key, "value", None))
-            if any(k in self.opened_row_keys for k in keys):
-                style += Style(dim=True)
-            if row_key.value in self.marked_row_keys:
-                return style + Style(bgcolor="dark_blue")
-            if any(k in self.highlighted_row_keys for k in keys):
-                return style + Style(bgcolor="grey23")
-        return style
-
-    def _post_selected_message(self) -> None:
-        if self._suppress_click_select:
-            self._suppress_click_select = False
-            return
-        super()._post_selected_message()
-
-    async def _on_click(self, event: events.Click) -> None:
-        """Handle Cmd/Ctrl-click toggle, Shift-click range select, and plain click anchor reset."""
-        meta = event.style.meta
-        if "row" in meta and "column" in meta:
-            row_index = meta["row"]
-            column_index = meta["column"]
-            if row_index >= 0 and self.show_cursor and self.cursor_type != "none":
-                if event.meta or event.ctrl or event.shift:
-                    # Suppress DataTable._on_click's RowSelected (runs after us in MRO) when we move cursor_coordinate.
-                    self._suppress_click_select = True
-                    self.call_later(setattr, self, "_suppress_click_select", False)
-                    if hasattr(self.app, "_handle_row_click_select"):
-                        self.app._handle_row_click_select(
-                            row_index, shift=event.shift, toggle=bool(event.meta or event.ctrl)
-                        )
-                    self.cursor_coordinate = Coordinate(row_index, column_index)
-                    self._scroll_cursor_into_view(animate=True)
-                    event.stop()
-                    return
-                if hasattr(self.app, "_handle_plain_row_click"):
-                    self.app._handle_plain_row_click(row_index)
 
 
 AUTOFILL_PROFILE_DIR = (
@@ -427,97 +121,152 @@ def _default_autofill_worker(profile_dir: Path) -> autofill.AutofillWorker:
 
 class JobCockpitApp(App[None]):
     CSS = """
-    #score { height: 1; padding: 0 1; background: $boost; }
-    #tabs { height: 2; padding: 0 1; }
-    #table { width: 65%; }
-    #table > .datatable--cursor {
-        background: $block-cursor-background;
-        color: #000000;
+    Screen {
+        background: #0d121d;
     }
-    #table:focus > .datatable--cursor {
-        background: $block-cursor-background;
-        color: #000000;
+    #score {
+        height: 1;
+        padding: 0 1;
+        background: #151c2c;
+        color: #cbd5e1;
     }
-    #detail-pane { width: 35%; border-left: solid $primary; padding: 0 1; }
+    #tabs {
+        height: 3;
+        padding: 0 1;
+        background: #111726;
+        border-bottom: solid #263248;
+    }
+    #workspace {
+        height: 1fr;
+    }
+    #table {
+        width: 65%;
+    }
+    #detail-pane {
+        width: 35%;
+        border-left: solid #263248;
+        background: #0f1523;
+        padding: 1 2;
+        scrollbar-size: 1 1;
+        scrollbar-background: #0f1523;
+        scrollbar-color: #263248;
+        scrollbar-color-hover: #38bdf8;
+    }
+    #detail-pane:focus-within {
+        border-left: solid #38bdf8;
+    }
+    #workspace.layout-wide #table {
+        width: 42%;
+    }
+    #workspace.layout-wide #detail-pane {
+        width: 58%;
+    }
+    #workspace.layout-table #table {
+        width: 100%;
+    }
+    #workspace.layout-table #detail-pane {
+        display: none;
+    }
+    Footer {
+        background: #151c2c;
+        color: #94a3b8;
+    }
+    FooterKey {
+        background: #151c2c;
+    }
+    FooterKey .footer-key--key {
+        background: #1e293b;
+        color: #38bdf8;
+        text-style: bold;
+    }
+    FooterKey .footer-key--description {
+        background: #151c2c;
+        color: #cbd5e1;
+    }
     """
     BINDINGS = [
         # --- Navigation ---
-        Binding("j", "down", "Down"),
-        Binding("k", "up", "Up"),
-        Binding("d", "page_table(0.5)", "½PgDn"),
+        Binding("j", "down", "Move"),
+        Binding("k", "up", "Up", show=False),
+        Binding("d", "page_table(0.5)", "½PgDn", show=False),
         Binding("ctrl+d", "page_table(0.5)", "½PgDn", show=False),
-        Binding("u", "page_table(-0.5)", "½PgUp"),
+        Binding("u", "page_table(-0.5)", "½PgUp", show=False),
         Binding("ctrl+u", "page_table(-0.5)", "½PgUp", show=False),
         Binding("ctrl+f", "page_table(1.0)", "PgDn", show=False),
         Binding("ctrl+b", "page_table(-1.0)", "PgUp", show=False),
-        Binding("g,g", "top", "Top"),
-        Binding("G", "bottom", "Bottom"),
+        Binding("g,g", "top", "Top", show=False),
+        Binding("G", "bottom", "Bottom", show=False),
         Binding("shift+g", "bottom", "Bottom", show=False),
-        Binding("J", "scroll_jd(3)", "JD ↓"),
+        Binding("J", "scroll_jd(3)", "JD ↓", show=False),
         Binding("shift+j", "scroll_jd(3)", "JD ↓", show=False),
-        Binding("K", "scroll_jd(-3)", "JD ↑"),
+        Binding("K", "scroll_jd(-3)", "JD ↑", show=False),
         Binding("shift+k", "scroll_jd(-3)", "JD ↑", show=False),
         # --- Triage & Marks ---
-        Binding("space", "toggle_mark", "Mark"),
-        Binding("V", "visual_mode", "Visual"),
+        Binding("space", "toggle_mark", "Mark", show=False),
+        Binding("V", "visual_mode", "Visual", show=False),
         Binding("shift+v", "visual_mode", "Visual", show=False),
         Binding("shift+down", "select_shift(1)", "Select ↓", show=False),
         Binding("shift+up", "select_shift(-1)", "Select ↑", show=False),
-        Binding("escape", "clear_marks", "Clear marks", show=False),
-        Binding("a", "mark('APPLIED')", "Applied"),
-        Binding("s", "mark('SKIPPED')", "Skip"),
-        Binding("S", "skip_marked", "Skip marked"),
-        Binding("shift+s", "skip_marked", "Skip marked", show=False),
-        Binding("x", "dismiss", "Dismiss"),
-        Binding("h", "hold", "Hold"),
-        Binding("z", "undo", "Undo"),
-        Binding("n", "edit_note", "Note"),
-        # --- Filtering & Search ---
-        Binding("question_mark", "search", "Search"),
-        Binding("slash", "location", "Location"),
-        Binding("f", "cycle_filter(1)", "Filter"),
-        Binding("F", "cycle_filter(-1)", "Filter back", show=False),
-        Binding("shift+f", "cycle_filter(-1)", "Filter back", show=False),
-        Binding("t", "toggle_72h", "72h"),
-        Binding("N", "toggle_new_grad", "New grad"),
-        Binding("shift+n", "toggle_new_grad", "New grad", show=False),
-        Binding("E", "toggle_intern", "Intern"),
-        Binding("shift+e", "toggle_intern", "Intern", show=False),
-        Binding("D", "filter_date", "Date"),
-        Binding("w", "filter_jd_keywords", "JD Words"),
-        Binding("T", "titles", "Titles"),
-        Binding("escape", "cancel_titles", "Cancel grouping", show=False),
-        # --- Application & Docs ---
+        Binding("escape", "clear_marks", "Clear marks", show=False, priority=True),
+        Binding("ctrl+g", "clear_marks", "Clear marks", show=False, priority=True),
         Binding("o", "stage(False)", "Open"),
         Binding("O", "stage(True)", "Open bg", show=False),
-        Binding("p", "preview", "Preview"),
-        Binding("P", "prefill", "Prefill"),
+        Binding("b", "toggle_save", "Save"),
+        Binding("B", "save_view", "Save view", show=False),
+        Binding("a", "mark('APPLIED')", "Applied"),
+        Binding("s", "mark('SKIPPED')", "Skip"),
+        Binding("S", "skip_marked", "Skip marked", show=False),
+        Binding("shift+s", "skip_marked", "Skip marked", show=False),
+        Binding("x", "dismiss", "Dismiss"),
+        Binding("h", "hold", "Hold", show=False),
+        Binding("z", "undo", "Undo", show=False),
+        Binding("n", "edit_note", "Note", show=False),
+        # --- Filtering & Search ---
+        Binding("f", "cycle_filter(1)", "Tab"),
+        Binding("F", "cycle_filter(-1)", "Filter back", show=False),
+        Binding("shift+f", "cycle_filter(-1)", "Filter back", show=False),
+        Binding("question_mark", "search", "Search"),
+        Binding("slash", "location", "Location"),
+        Binding("C", "clear_filters", "Clear"),
+        Binding("shift+c", "clear_filters", "Clear", show=False),
+        Binding("t", "toggle_72h", "72h", show=False),
+        Binding("N", "toggle_new_grad", "New grad", show=False),
+        Binding("shift+n", "toggle_new_grad", "New grad", show=False),
+        Binding("E", "toggle_intern", "Intern", show=False),
+        Binding("shift+e", "toggle_intern", "Intern", show=False),
+        Binding("D", "filter_date", "Date", show=False),
+        Binding("w", "filter_jd_keywords", "JD Words", show=False),
+        Binding("T", "titles", "Titles"),
+        Binding("escape", "cancel_titles", "Cancel grouping", show=False, priority=True),
+        # --- Application & Docs ---
+        Binding("p", "preview", "Preview", show=False),
+        Binding("P", "prefill", "Prefill", show=False),
         Binding("shift+p", "prefill", "Prefill", show=False),
-        Binding("A", "autofill", "Autofill"),
+        Binding("A", "autofill", "Autofill", show=False),
         Binding("shift+a", "autofill", "Autofill", show=False),
-        Binding("i", "open_dossier", "Dossier"),
-        Binding("e", "edit_dossier", "Edit (nvim)"),
+        Binding("i", "open_dossier", "Dossier", show=False),
+        Binding("e", "edit_dossier", "Edit (nvim)", show=False),
         Binding("v", "edit_dossier", "Nvim", show=False),
-        Binding("I", "rerun_intel", "Re-eval"),
-        Binding("M", "generate_marked", "Dossiers"),
+        Binding("I", "rerun_intel", "Re-eval", show=False),
+        Binding("M", "generate_marked", "Dossiers", show=False),
         Binding("shift+m", "generate_marked", "Dossiers", show=False),
-        Binding("b", "toggle_save", "Save/MD"),
-        Binding("B", "save_view", "Save view"),
-        Binding("c", "copy_cover_letter", "Cover"),
-        Binding("y", "yank", "Outreach"),
-        Binding("r", "referrals", "Referrals"),
-        Binding("X", "open_folder", "Folder"),
+        Binding("c", "copy_cover_letter", "Cover", show=False),
+        Binding("y", "yank", "Outreach", show=False),
+        Binding("r", "referrals", "Referrals", show=False),
+        Binding("X", "open_folder", "Folder", show=False),
         Binding("shift+x", "open_folder", "Folder", show=False),
-        Binding("m", "move_stage", "Stage"),
-        Binding("1", "archetype('swe_backend')", "swe"),
-        Binding("2", "archetype('data_eng')", "data"),
-        Binding("3", "archetype('analytics_msba')", "analytics"),
-        # --- System ---
-        Binding("H", "segment", "Sheet"),
+        Binding("m", "move_stage", "Stage", show=False),
+        Binding("1", "archetype('swe_backend')", "swe", show=False),
+        Binding("2", "archetype('data_eng')", "data", show=False),
+        Binding("3", "archetype('analytics_msba')", "analytics", show=False),
+        # --- Layout & System ---
+        Binding("backslash", "cycle_layout", "Layout"),
+        Binding("H", "segment", "Sheet", show=False),
         Binding("shift+h", "segment", "Sheet", show=False),
-        Binding("W", "export_xlsx", "Export"),
+        Binding("W", "export_xlsx", "Export", show=False),
         Binding("shift+w", "export_xlsx", "Export", show=False),
-        Binding("R", "sync", "Sync mail"),
+        Binding("R", "sync", "Sync mail", show=False),
+        Binding("f1", "help", "Help"),
         Binding("q", "quit", "Quit"),
         Binding("alt+shift+j", "quit", "Quit", show=False),
         Binding("alt+j", "quit", "Quit", show=False),
@@ -572,11 +321,16 @@ class JobCockpitApp(App[None]):
         self._visual_mode: bool = False
         self._bulk_confirm: frozenset[str] | None = None  # marked set awaiting a second G press
         self._dossier_wait: set[str] = set()  # jobs whose dossier this session is waiting on
+        self._layout_idx: int = 0  # index into LAYOUT_MODES (split, wide JD, table-only)
+        self._score_counts_markup: str = ""
+        self._score_meta: str = ""
+        self._detail_cache: dict[str, str] = {}
+        self._timeline_cache: dict[str, str] = {}
 
     def compose(self) -> ComposeResult:
         yield Static(id="score")
-        yield Static(id="tabs")
-        with Horizontal():
+        yield TabBar(id="tabs")
+        with Horizontal(id="workspace"):
             yield CockpitTable(id="table", cursor_type="row", zebra_stripes=True, cell_padding=1)
             with VerticalScroll(id="detail-pane"):
                 yield Static(id="detail")
@@ -593,6 +347,10 @@ class JobCockpitApp(App[None]):
         self._reload()
         self._kick_intel()
         self.set_interval(DOSSIER_POLL_S, self._poll_dossiers)
+
+    def _shown_location(self, r: dict[str, Any]) -> str:
+        location = r.get("location") or ""
+        return wa_first(location) if (self.loc_query or "").strip().lower() == "wa" else location
 
     def _apply_sort(self) -> None:
         if not self.sort_col:
@@ -624,6 +382,8 @@ class JobCockpitApp(App[None]):
                 return (self._title_roles.get(t, t).lower(), t, (r.get("company") or "").lower())
 
             self.rows.sort(key=role_key, reverse=self.sort_reverse)
+        elif col == "location":
+            self.rows.sort(key=lambda r: self._shown_location(r).lower(), reverse=self.sort_reverse)
         elif col == "score":
             self.rows.sort(
                 key=lambda r: (r.get("priority_score") if r.get("priority_score") is not None else 0.0),
@@ -644,7 +404,6 @@ class JobCockpitApp(App[None]):
             field_map = {
                 "company": "company",
                 "title": "title",
-                "location": "location",
                 "site": "site",
                 "archetype": "resume_archetype",
                 "status": "status",
@@ -710,6 +469,8 @@ class JobCockpitApp(App[None]):
             self._recent_applied = recent_applied_companies(con, days=30)
             b = scoreboard(con)
             summary = applied_summary(con) if tracking else None
+        self._detail_cache.clear()
+        self._timeline_cache.clear()
         self._view_rows = self.rows
         if self.title_role is not None:
             keep = self.title_role.titles
@@ -721,6 +482,7 @@ class JobCockpitApp(App[None]):
         table.clear()
         table.highlighted_row_keys.clear()
         table.opened_row_keys.clear()
+        table.cell_styles.clear()
         in_dismissed_view = TABS[self.tab_idx] == "DISMISSED"
         self.marked &= {r["dedup_key"] for r in self.rows}
         table.marked_row_keys = set(self.marked)
@@ -738,6 +500,8 @@ class JobCockpitApp(App[None]):
             opened = bool(r.get("opened_at"))
             if opened:
                 table.opened_row_keys.add(r["dedup_key"])
+            for col_key, cell_style in _row_cell_styles(r, tracking).items():
+                table.cell_styles[(r["dedup_key"], col_key)] = cell_style
             # Format Fit column: "…" if a saved job's dossier is pending/running, "4.2" if done, "!" if failed.
             # Unsaving leaves intel_status='pending', but the worker only claims saved jobs, so an
             # unsaved "…" would never resolve; show "—" instead.
@@ -760,7 +524,7 @@ class JobCockpitApp(App[None]):
             match_str = f"{match_val:.0f}" if match_val is not None else "—"
             title = f"{OPENED_MARK} {r['title']}" if opened else r["title"]
             cells = (
-                fit_str, score_str, r["company"], title, r["location"] or "",
+                fit_str, score_str, r["company"], title, self._shown_location(r),
                 r["site"] or "", r["resume_archetype"], shown(r["status"]), match_str,
             )
             if r["dedup_key"] in table.skipped_row_keys:
@@ -780,6 +544,11 @@ class JobCockpitApp(App[None]):
         date_indicator = f" | date:{self.date_filter}" if self.date_filter else ""
         date_indicator += f" | role:{self.title_role.role} ({len(self.rows)})" if self.title_role else ""
         counts = f"Applied: {b['applied_today']}/{DAILY_GOAL} today | Pos:{b['positive']}"
+        goal_color = "#34d399" if b["applied_today"] >= DAILY_GOAL else "#38bdf8"
+        counts_markup = (
+            f"[bold {goal_color}]Applied: {b['applied_today']}/{DAILY_GOAL}[/][#94a3b8] today[/]"
+            f" [#334155]│[/] [bold #34d399]Pos:{b['positive']}[/]"
+        )
         if summary:
             counts = (
                 f"Applied: {summary['total_applied']} | 7d: {summary['applied_7d']} | "
@@ -787,19 +556,22 @@ class JobCockpitApp(App[None]):
                 f"Screens: {summary['mature_14d_screens']} / {summary['mature_14d_count']} mature "
                 f"({_pct(summary['mature_screen_rate_pct'])})"
             )
-        self._score_base = (
-            f"{counts}   "
-            f"[{label} | sheet:{self.segment or 'all'} | loc:{self.loc_query or 'any'}{date_indicator} | q:{self.search_query or 'none'}{jd_indicator}{sort_indicator}]"
+            counts_markup = f"[bold #38bdf8]{escape(counts)}[/]"
+        self._score_counts_markup = counts_markup
+        self._score_meta = (
+            f"[{label} | sheet:{self.segment or 'all'} | loc:{self.loc_query or 'any'}{date_indicator} "
+            f"| q:{self.search_query or 'none'}{jd_indicator}{sort_indicator}]"
         )
+        self._score_base = f"{counts}   {self._score_meta}"
         self._render_score(b)
         self._render_tabs()
         self._show(table.cursor_row)
 
     def _render_score(self, counts: dict[str, int]) -> None:
-        """Write the title bar: the cached filter/scoreboard text plus the live dossier counter.
+        """Write the title bar: daily goal/metrics, context metadata, dossier status, and mode pills.
 
         Contract: `counts` carries the keys from db.dossier_counts; zero parts are omitted.
-        Limits: relies on `_score_base` set by `_reload`; markup is escaped, so user input stays literal.
+        Limits: relies on `_score_counts_markup` and `_score_meta` set by `_reload`; user strings are escaped.
         """
         self._last_dossier_counts = {k: counts.get(k, 0) for k in DOSSIER_KEYS}
         parts = [
@@ -807,14 +579,21 @@ class JobCockpitApp(App[None]):
             for n, word in zip(self._last_dossier_counts.values(), ("generating", "regenerating", "queued"))
             if n
         ]
-        dossiers = f"   [b]Dossiers:[/b] [yellow]{' · '.join(parts)}[/yellow]" if parts else "   [dim]Dossiers: idle[/dim]"
+        dossiers = (
+            f"   [bold #08101c on #fbbf24] Dossiers: {' · '.join(parts)} [/]"
+            if parts
+            else "   [#64748b]Dossiers: idle[/]"
+        )
         if self._visual_mode:
-            sel = f"   [reverse cyan] VISUAL ({len(self.marked)}) [/reverse cyan]"
+            sel = f"   [bold #08101c on #38bdf8] VISUAL ({len(self.marked)}) [/]"
         elif self.marked:
-            sel = f"   [cyan]{len(self.marked)} selected[/cyan]"
+            sel = f"   [bold #38bdf8]● {len(self.marked)} selected[/]"
         else:
             sel = ""
-        self.query_one("#score", Static).update(escape(self._score_base) + dossiers + sel)
+        layout_key, layout_label = LAYOUT_MODES[self._layout_idx]
+        layout_tag = f"   [#94a3b8 on #1e293b] {layout_label} [/]" if layout_key != "split" else ""
+        meta = f"   [#64748b]{escape(self._score_meta)}[/]" if self._score_meta else ""
+        self.query_one("#score", Static).update(self._score_counts_markup + meta + dossiers + sel + layout_tag)
 
     def _score_cell(self, r: dict[str, Any], tracking: bool) -> str:
         """Format the Score cell text, including the ★ saved and ● marked prefixes."""
@@ -837,7 +616,7 @@ class JobCockpitApp(App[None]):
                 if key in table.skipped_row_keys:
                     cell = Text(cell, style="dim")
                 table.update_cell(key, "score", cell)
-        table.refresh()
+        table.invalidate_render_cache()
         self._render_score(self._last_dossier_counts)
 
     def _select_range(self, start_row: int, end_row: int, *, clear: bool = True) -> None:
@@ -869,6 +648,9 @@ class JobCockpitApp(App[None]):
             self._selection_anchor = anchor
             self._select_range(anchor, row_index, clear=not toggle)
         elif toggle:
+            cursor = self.query_one(CockpitTable).cursor_row
+            if not self.marked and row_index != cursor:
+                self.marked = {self.rows[cursor]["dedup_key"]}  # as in a file manager, the current row stays selected
             key = self.rows[row_index]["dedup_key"]
             self.marked ^= {key}
             self._selection_anchor = row_index
@@ -897,33 +679,38 @@ class JobCockpitApp(App[None]):
         self.run_worker(self._poll_dossiers_worker, thread=True, group="dossier-poll", exclusive=True, exit_on_error=False)
 
     def _poll_dossiers_worker(self) -> None:
-        """Reload only when counts changed, so dossiers generated by another process (e.g. `cockpit intel`) show up."""
+        """Reload only when counts changed, so dossiers generated by another process (e.g. `cockpit intel`) show up.
+
+        Contract:
+        - Uses one short-lived DB session to check both dossier counts and pending autofill jobs.
+        - Returns silently on DuckDB lock/IO errors so the next poll tick retries cleanly.
+        """
+        waiting_keys = list(self._autofill_waiting)
+        ready_statuses: list[tuple[str, str]] = []
         try:
             with session(self.db_path) as con:
                 counts = dossier_counts(con)
-        except Exception:
+                for key in waiting_keys:
+                    row = get_job(con, key)
+                    status = row.get("intel_status") if row else "failed"
+                    if status in ("done", "failed"):
+                        ready_statuses.append((key, status))
+        except duckdb.Error:
             return  # DB briefly locked by another process; try again next tick.
         if counts != self._last_dossier_counts:
             self.call_from_thread(self._on_dossier_change)
-        # Jobs whose form is waiting on a dossier: open the finished ones, report the failed.
-        for key in list(self._autofill_waiting):
-            try:
-                with session(self.db_path) as con:
-                    row = get_job(con, key)
-            except Exception:
-                return
-            status = row.get("intel_status") if row else "failed"
-            if status in ("done", "failed"):
-                self.call_from_thread(self._autofill_ready, key, status)
+        for key, status in ready_statuses:
+            self.call_from_thread(self._autofill_ready, key, status)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """App keys stay inert while a pop-up is open, so e.g. `s` in the Titles table never skips
-        the job behind it. Pop-ups own their keys through their own BINDINGS."""
+        """Gate app-level keys so modals own Esc/shortcuts and Esc prioritizes canceling grouping over clearing marks."""
+        if len(self.screen_stack) > 1:
+            return action == "quit"
         if action == "cancel_titles":
             return self._titles_cancel is not None
-        if action == "clear_marks" and self._titles_cancel is not None:
-            return False  # Esc belongs to the grouping cancel while it runs
-        return len(self.screen_stack) == 1 or action == "quit"
+        if action == "clear_marks":
+            return self._titles_cancel is None and bool(self.marked or self._visual_mode)
+        return True
 
     # ---- Titles view: AI role breakdown of the current view ----
 
@@ -1094,11 +881,35 @@ class JobCockpitApp(App[None]):
         return self.rows[i] if 0 <= i < len(self.rows) else None
 
     def _show(self, index: int) -> None:
+        """Render the structured Flight Deck detail pane for the highlighted job (or an actionable empty state).
+
+        Contract:
+        - Preserves literal labels (`Match:`, `Matched Skills:`) relied on by downstream assertions.
+        - Escapes all user/scraped strings before inserting into Rich markup.
+
+        Limits: Horizontal divider width is fixed at 44 columns so it fits standard split panes cleanly.
+        """
         detail = self.query_one("#detail", Static)
         if not 0 <= index < len(self.rows):
-            detail.update("No jobs in this view.")
+            active = self._active_filter_tokens()
+            if active:
+                chips = "  ".join(f"[#08101c on #fbbf24] {escape(tok)} [/]" for tok in active)
+                detail.update(
+                    "[bold #f8fafc]No jobs match the current filters.[/]\n\n"
+                    f"[#94a3b8]Active filters:[/] {chips}\n\n"
+                    "[#64748b]Press [bold #38bdf8]C[/] to clear all filters, or [bold #38bdf8]f[/]/[bold #38bdf8]F[/] to switch tabs.[/]"
+                )
+            else:
+                detail.update(
+                    "[bold #f8fafc]No jobs in this view.[/]\n\n"
+                    "[#64748b]Press [bold #38bdf8]f[/]/[bold #38bdf8]F[/] (or click a tab above) to switch views.[/]"
+                )
             return
         r = self.rows[index]
+        cache_key = r["dedup_key"]
+        if (cached := self._detail_cache.get(cache_key)) is not None:
+            detail.update(cached)
+            return
         scored = score_job(
             r["title"],
             r["description"] or "",
@@ -1110,13 +921,45 @@ class JobCockpitApp(App[None]):
         matched = scored.matched
         highlighted_desc = highlight_jd(r["description"] or "", matched, self.rules)
 
-        notes_line = f"\n[b]Notes:[/b] {escape(r['notes'])}\n" if r.get("notes") else ""
-        fit_line = f" · [b]Fit:[/b] {r['fit_score']:.1f}/5.0" if r.get("fit_score") is not None else ""
-        match_line = ""
+        # 1. Hero header + status/warning badges
+        badges: list[str] = []
+        if r.get("is_saved"):
+            badges.append("[bold #08101c on #fbbf24] ★ SAVED [/]")
+        if r.get("opened_at"):
+            badges.append("[#94a3b8 on #1e293b] ↗ OPENED [/]")
+        if scored.disqualified_reason:
+            badges.append(f"[bold #08101c on #f87171] {escape(scored.disqualified_reason)} [/]")
+        if r.get("company_norm") in getattr(self, "_recent_applied", set()) and r.get("status") != "APPLIED":
+            badges.append("[bold #08101c on #fbbf24] APPLIED <30d [/]")
+        badge_str = ("  " + " ".join(badges)) if badges else ""
+
+        # 2. Color-coded scorecard strip (Score/Fit/Match on row 1; YOE/JD on row 2 to avoid dangling wrap dividers)
+        score_metrics: list[str] = []
+        if r.get("priority_score") is not None:
+            ps = r["priority_score"]
+            score_metrics.append(f"[#64748b]Score:[/] [bold {_score_color(ps)}]{ps:.0f}[/]")
+        if r.get("fit_score") is not None:
+            fs = r["fit_score"]
+            score_metrics.append(f"[#64748b]Fit:[/] [bold {_fit_color(fs)}]{fs:.1f}/5.0[/]")
         if r.get("match_score") is not None:
+            ms = r["match_score"]
             pen = r.get("seniority_penalty") or 0
-            pen_note = f" (pen {pen})" if pen else ""
-            match_line = f" · [b]Match:[/b] {r['match_score']:.0f}/100{pen_note}"
+            pen_note = f" [#f87171](pen {pen})[/]" if pen else ""
+            score_metrics.append(f"[#64748b]Match:[/] [bold {_match_color(ms)}]{ms:.0f}/100[/]{pen_note}")
+        meta_metrics: list[str] = []
+        if scored.required_yoe:
+            meta_metrics.append(f"[#64748b]YOE:[/] [#e2e8f0]{scored.required_yoe}+ yrs[/]")
+        jd_len = len((r["description"] or "").strip())
+        # Stub JDs get fetched from the posting when saved; flag them so it's no surprise.
+        if jd_len >= intel.MIN_JD_CHARS:
+            meta_metrics.append(f"[#64748b]JD:[/] [#34d399]{jd_len / 1000:.1f}k chars[/]")
+        else:
+            meta_metrics.append("[bold #f87171]JD: missing (fetched on save)[/]")
+        sep = "  [#334155]·[/]  "
+        metric_lines = [sep.join(group) for group in (score_metrics, meta_metrics) if group]
+        metrics_line = "\n".join(metric_lines)
+
+        # 3. Parse shadow matched skills + timing/source metadata
         raw_matched_skills = r.get("matched_skills")
         shadow_skills: list[str] = []
         if isinstance(raw_matched_skills, str) and raw_matched_skills.strip():
@@ -1129,7 +972,7 @@ class JobCockpitApp(App[None]):
         elif isinstance(raw_matched_skills, list):
             shadow_skills = [str(s) for s in raw_matched_skills]
         shadow_skills_line = (
-            f"[b]Matched Skills:[/b] {escape(', '.join(shadow_skills) or '—')}\n"
+            f"[#64748b]Matched Skills:[/] [#34d399]{escape(', '.join(shadow_skills) or '—')}[/]\n"
             if r.get("match_score") is not None or shadow_skills
             else ""
         )
@@ -1141,36 +984,37 @@ class JobCockpitApp(App[None]):
             ymd = raw_disc[:10].replace("-", "_")
             source_folder = f"results/{ymd[:7]}/{ymd}/"
 
-        timing_line = f"[b]Posted:[/b] {escape(posted_str)}" + (f" · [b]Discovered:[/b] {escape(disc_str)}" if disc_str else "")
-        source_line = f" · [b]Source:[/b] {escape(source_folder)}" if source_folder else ""
-        yoe_str = f" · [b]YOE:[/b] {scored.required_yoe}+ yrs" if scored.required_yoe else ""
-        disq_badge = f" [bold red]({scored.disqualified_reason})[/bold red]" if scored.disqualified_reason else ""
-        cooldown_badge = (
-            " [bold yellow][APPLIED <30d][/bold yellow]"
-            if r.get("company_norm") in getattr(self, "_recent_applied", set()) and r.get("status") != "APPLIED"
-            else ""
-        )
-        dossier_line = f"\n[b]Dossier:[/b] {escape(r['intel_path'])}" if r.get("intel_path") else ""
-        timeline = self._timeline(r)
-        jd_len = len((r["description"] or "").strip())
-        # Stub JDs get fetched from the posting when saved; flag them so it's no surprise.
-        jd_badge = (
-            f" · [b]JD:[/b] {jd_len / 1000:.1f}k chars"
-            if jd_len >= intel.MIN_JD_CHARS
-            else " · [bold red]JD: missing (fetched on save)[/bold red]"
-        )
+        timing_parts = [f"[#64748b]Posted:[/] [#cbd5e1]{escape(posted_str)}[/]"]
+        if disc_str:
+            timing_parts.append(f"[#64748b]Seen:[/] [#94a3b8]{escape(disc_str)}[/]")
+        if source_folder:
+            timing_parts.append(f"[#64748b]Src:[/] [#94a3b8]{escape(source_folder)}[/]")
+        timing_line = "  [#334155]·[/]  ".join(timing_parts)
 
-        detail.update(
-            f"[b]{escape(r['title'])}[/b]{disq_badge}{cooldown_badge}\n{escape(r['company'])} — {escape(r['location'] or '')}{fit_line}{match_line}\n"
-            f"{timing_line}{source_line}{yoe_str}{jd_badge}\n"
+        notes_line = f"[bold #fbbf24]Note:[/] [#fde68a]{escape(r['notes'])}[/]\n" if r.get("notes") else ""
+        dossier_line = f"\n[#64748b]Dossier:[/] [#94a3b8]{escape(r['intel_path'])}[/]" if r.get("intel_path") else ""
+        timeline = self._timeline(r)
+        rule = "[#263248]────────────────────────────────────────────[/]"
+        jd_rule = "[#263248]──[/] [bold #94a3b8]Job Description[/] [#263248]─────────────────────────[/]"
+        matched_line = f"[#64748b]Matched:[/] [#38bdf8]{escape(', '.join(matched) or '—')}[/]"
+
+        rendered = (
+            f"[bold #f8fafc]{escape(r['title'])}[/]{badge_str}\n"
+            f"[bold #38bdf8]{escape(r['company'])}[/]  [#475569]·[/]  [#cbd5e1]{escape(r['location'] or 'Location unspecified')}[/]\n"
+            f"{metrics_line}\n"
+            f"{rule}\n"
+            f"{timing_line}\n"
             f"{notes_line}{timeline}"
-            f"[b]Matched:[/b] {escape(', '.join(matched) or '—')}\n"
+            f"{matched_line}\n"
             f"{shadow_skills_line}"
-            f"[b]URL:[/b] {escape(r['apply_url'])}\n"
-            f"[b]Resume:[/b] {escape(macos.posix_path(r['resume_path']))}"
+            f"[#64748b]URL:[/] [#94a3b8]{escape(r['apply_url'])}[/]\n"
+            f"[#64748b]Resume:[/] [#94a3b8]{escape(macos.posix_path(r['resume_path']))}[/]"
             f"{dossier_line}\n\n"
+            f"{jd_rule}\n"
             f"{highlighted_desc}"
         )
+        self._detail_cache[cache_key] = rendered
+        detail.update(rendered)
 
     def _timeline(self, r: dict[str, Any]) -> str:
         """Markup for a job's status history (date, change, who made it, note), or "" if it has none.
@@ -1179,19 +1023,27 @@ class JobCockpitApp(App[None]):
         """
         if r.get("status") == FunnelState.QUEUED.value and not r.get("opened_at"):
             return ""
+        key = r["dedup_key"]
+        if (cached := self._timeline_cache.get(key)) is not None:
+            return cached
         try:
             with session(self.db_path) as con:
-                steps = fetch_job_transitions(con, r["dedup_key"])
-        except Exception:
+                steps = fetch_job_transitions(con, key)
+        except duckdb.Error:
             return ""  # DB briefly locked by another process; the next highlight redraws it.
-        lines = [
-            f"  {(t['transitioned_at'] or '')[:16]}  opened"  # an open is an event, not a status change
-            if t["triggered_by"] == "tui-open"
-            else f"  {(t['transitioned_at'] or '')[:10]}  {shown(t['from_status']) or '—'} → {shown(t['to_status'])}  ({t['triggered_by']})"
-            + (f"  {t['notes']}" if t.get("notes") else "")
-            for t in steps
-        ]
-        return f"[b]Timeline:[/b]\n{escape(chr(10).join(lines))}\n" if lines else ""
+        lines: list[str] = []
+        for t in steps:
+            if t["triggered_by"] == "tui-open":
+                ts = escape((t["transitioned_at"] or "")[:16])
+                lines.append(f"  [#64748b]{ts}[/][#94a3b8]  opened[/]")
+            else:
+                ts = escape((t["transitioned_at"] or "")[:10])
+                step_text = f"{shown(t['from_status']) or '—'} → {shown(t['to_status'])}  ({t['triggered_by']})"
+                note_part = f"  [#fde68a]{escape(t['notes'])}[/]" if t.get("notes") else ""
+                lines.append(f"  [#64748b]{ts}[/]  [#cbd5e1]{escape(step_text)}[/]{note_part}")
+        result = f"[#64748b]Timeline:[/]\n{chr(10).join(lines)}\n" if lines else ""
+        self._timeline_cache[key] = result
+        return result
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if event.data_table.id == "table" and self._visual_mode and self._selection_anchor is not None:
@@ -1305,6 +1157,8 @@ class JobCockpitApp(App[None]):
         with session(self.db_path) as con:
             record_open(con, key)
         job["opened_at"] = job.get("opened_at") or "just now"
+        self._detail_cache.pop(key, None)
+        self._timeline_cache.pop(key, None)
         table = self.query_one(CockpitTable)
         table.opened_row_keys.add(key)
         table.update_cell(key, "title", f"{OPENED_MARK} {job['title']}")
@@ -1608,21 +1462,29 @@ class JobCockpitApp(App[None]):
     def _save_jobs(self, jobs: list[dict[str, Any]]) -> int:
         """Save every not-yet-saved job, write its stubs, and queue its dossier; returns how many were saved.
 
-        Limits: never unsaves; one index rebuild for the whole batch.
+        Contract:
+        - Uses one DB session for all saves and the single index rebuild, then kicks the intel worker.
+        - Stops early if stub directory creation fails on disk; never unsaves already-saved jobs.
         """
+        unsaved = [job for job in jobs if not job.get("is_saved")]
+        if not unsaved:
+            return 0
         saved = 0
-        for job in jobs:
-            if job.get("is_saved"):
-                continue
-            job_folder = intel.job_folder_path(job, self.export_dir)
-            with session(self.db_path) as con:
-                toggle_saved(con, job["dedup_key"], intel_path=str(job_folder / "05_interview_dossier.md"), folder_path=str(job_folder))
-            if not self._write_job_stubs(job):
-                break
-            saved += 1
-        if saved:
-            with session(self.db_path) as con:
+        with session(self.db_path) as con:
+            for job in unsaved:
+                job_folder = intel.job_folder_path(job, self.export_dir)
+                toggle_saved(
+                    con,
+                    job["dedup_key"],
+                    intel_path=str(job_folder / "05_interview_dossier.md"),
+                    folder_path=str(job_folder),
+                )
+                if not self._write_job_stubs(job):
+                    break
+                saved += 1
+            if saved:
                 intel.rebuild_index(con, self.export_dir)
+        if saved:
             self._kick_intel()
         return saved
 
@@ -1698,8 +1560,53 @@ class JobCockpitApp(App[None]):
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         return Path.home() / "Downloads" / f"cockpit_{slug}_{stamp}.xlsx"
 
+    def _export_report_generator(self) -> Callable[[str, str], str]:
+        if self.generate is not None:
+            return self.generate
+        # 1. Primary ([export_report] provider/model), then fallback; skip providers that can't start.
+        cfg = self.rules.get("export_report", {})
+        clients = []
+        for provider, model in (
+            (cfg.get("provider"), cfg.get("model")),
+            (cfg.get("fallback_provider"), cfg.get("fallback_model")),
+        ):
+            if provider is None and model is None and clients:
+                continue
+            try:
+                client = intel.create_llm_client(
+                    provider=provider,
+                    model_name=model,
+                    agy_task=exporters.EXPORT_REPORT_AGY_TASK,
+                )
+            except intel.IntelUnavailable:
+                continue
+            clients.append((f"{provider or 'default'} {model or ''}".strip(), client))
+
+        def fell_back(old: str, new: str, err: Exception) -> None:
+            self.call_from_thread(
+                self.notify,
+                f"Export report: {old} failed ({err}); using {new}",
+                severity="warning",
+                timeout=8,
+            )
+
+        return intel.fallback_chain(clients, fell_back)
+
+    def _export_report_worker(self, xlsx_path: Path) -> None:
+        try:
+            gen = self._export_report_generator()
+            report_path = exporters.generate_export_strategy_report(
+                xlsx_path,
+                gen,
+                career_ops_root=self.career_ops_root,
+            )
+        except Exception as exc:  # noqa: BLE001 - surface LLM/parse failures via toast
+            self.call_from_thread(self.notify, f"Strategy report failed: {exc}", severity="error", timeout=10)
+            return
+        self.call_from_thread(self.notify, f"Strategy report saved to {report_path.name}", timeout=8)
+
     def action_export_xlsx(self) -> None:
-        """Export marked jobs (or the entire current filtered list) to a formatted `.xlsx` workbook."""
+        """Export marked jobs (or the entire current filtered list) to `.xlsx` and generate a strategy `.md` report."""
         rows_to_export = self._targets() if self.marked else list(self.rows)
         if not rows_to_export:
             self.notify("No jobs in current view to export.", severity="warning")
@@ -1715,7 +1622,14 @@ class JobCockpitApp(App[None]):
             except Exception as exc:
                 self.notify(f"Export failed: {exc}", severity="error")
                 return
-            self.notify(f"Exported {len(rows_to_export)} {scope} jobs to {out.name}")
+            self.notify(f"Exported {len(rows_to_export)} {scope} jobs to {out.name}; generating strategy report…")
+            self.run_worker(
+                lambda: self._export_report_worker(out),
+                thread=True,
+                group="export_report",
+                exclusive=False,
+                exit_on_error=False,
+            )
 
         self.push_screen(
             NoteModal(f"Export {len(rows_to_export)} {scope} jobs to .xlsx", initial_value=default_path),
@@ -1770,6 +1684,7 @@ class JobCockpitApp(App[None]):
         self._select_range(self._selection_anchor, table.cursor_row, clear=True)
 
     def action_clear_marks(self) -> None:
+        """Exit visual mode and clear all marked rows (`Esc` or `Ctrl+G`)."""
         changed = bool(self.marked or self._visual_mode)
         self._visual_mode = False
         self._selection_anchor = None
@@ -1777,6 +1692,7 @@ class JobCockpitApp(App[None]):
             self.marked.clear()
         if changed:
             self._sync_marks_to_table()
+            self.notify("Selection cleared.", timeout=2)
 
     def action_dismiss(self) -> None:
         """Marked rows (or the cursor row) become dismissed; if all already are, they are restored instead."""
@@ -1955,26 +1871,117 @@ class JobCockpitApp(App[None]):
     def _active_flags(self) -> list[str]:
         return [n for n, on in (("72h", self.f_72h), ("new-grad", self.f_new_grad), ("intern", self.f_intern)) if on]
 
+    def _active_filter_tokens(self) -> list[str]:
+        """Return all active filter labels (flags, field filters, and drilled-down role) in display order."""
+        filters = [*self._active_flags()]
+        filters += [
+            f"{k}:{v}"
+            for k, v in (
+                ("sheet", self.segment),
+                ("loc", self.loc_query),
+                ("q", self.search_query),
+                ("jd", self.jd_keywords),
+                ("date", self.date_filter),
+            )
+            if v
+        ]
+        if self.title_role:
+            filters.append(f"role:{self.title_role.role}")
+        return filters
+
+    def _select_tab(self, idx: int) -> None:
+        """Switch directly to tab `idx` (used by mouse clicks on TabBar); ignores out-of-range or no-op clicks."""
+        if 0 <= idx < len(TABS) and idx != self.tab_idx:
+            self.tab_idx = idx
+            self._reload(0)
+
     def action_cycle_filter(self, step: int = 1) -> None:
         """`f` moves to the next tab, `F` (step -1) to the previous one; both wrap around."""
         self.tab_idx = (self.tab_idx + step) % len(TABS)
         self._reload(0)
 
+    def action_clear_filters(self) -> None:
+        """Reset every active narrowing filter (`C`) and reload the current tab.
+
+        Contract:
+        - Clears boolean flags, text/date/segment filters, and any role drill-down.
+        - Preserves the active tab and sort column; notifies if nothing was active.
+        """
+        if not self._active_filter_tokens():
+            self.notify("No active filters to clear.", timeout=2)
+            return
+        self.f_72h = self.f_new_grad = self.f_intern = False
+        self.segment = self.loc_query = self.search_query = self.jd_keywords = self.date_filter = None
+        self.title_role = None
+        self._reload(0)
+        self.notify("Cleared all filters.", timeout=2)
+
+    def action_cycle_layout(self) -> None:
+        """Cycle the workspace split (`\\`): Split 65/35 → Wide JD 42/58 → Table only 100/0.
+
+        Contract:
+        - Swaps the layout CSS class on `#workspace`, refreshes the title column width, and updates the status bar.
+        """
+        workspace = self.query_one("#workspace", Horizontal)
+        workspace.remove_class("layout-wide", "layout-table")
+        self._layout_idx = (self._layout_idx + 1) % len(LAYOUT_MODES)
+        key, label = LAYOUT_MODES[self._layout_idx]
+        if key != "split":
+            workspace.add_class(f"layout-{key}")
+        table = self.query_one(CockpitTable)
+        self.call_after_refresh(lambda: table.adjust_title_width(table.size.width))
+        self._render_score(self._last_dossier_counts)
+        self.notify(f"Layout: {label}", timeout=2)
+
+    def action_help(self) -> None:
+        """Open the categorized keyboard shortcut and color-legend modal (`F1`)."""
+        self.push_screen(HelpModal())
+
     def _render_tabs(self) -> None:
-        """Row 1: every tab with its count under the current filters; row 2: the filters that narrow them."""
+        """Row 1: clickable stage tabs with counts; row 2: active filter pills + clear hint.
+
+        Contract:
+        - Records exact `(start, end)` column spans on `TabBar.tab_spans` matching `TABS`.
+        - Includes all active filter tokens in plain rendered text.
+        """
         tabs = Text()
-        for tab in TABS:
-            label = f" {TAB_LABELS[tab]} {self._tab_counts.get(tab, 0)} "
-            tabs.append(label, style="reverse bold" if tab == TABS[self.tab_idx] else "dim")
+        spans: list[tuple[int, int]] = []
+        col = 0
+        # 1. Render row 1 stage tabs and track click hitboxes
+        for idx, tab in enumerate(TABS):
+            count = self._tab_counts.get(tab, 0)
+            name = TAB_LABELS[tab]
+            start = col
+            if idx == self.tab_idx:
+                seg = f" {name} {count} "
+                tabs.append(seg, style="bold #08101c on #38bdf8")
+            elif count > 0:
+                seg = f" {name} {count} "
+                tabs.append(f" {name} ", style="#cbd5e1")
+                tabs.append(f"{count} ", style="#64748b")
+            else:
+                seg = f" {name} {count} "
+                tabs.append(seg, style="#475569")
+            col += len(seg)
+            spans.append((start, col))
             tabs.append(" ")
-        filters = [*self._active_flags()]
-        filters += [f"{k}:{v}" for k, v in (("sheet", self.segment), ("loc", self.loc_query), ("q", self.search_query),
-                                            ("jd", self.jd_keywords), ("date", self.date_filter)) if v]
-        if self.title_role:
-            filters.append(f"role:{self.title_role.role}")
-        tabs.append("\nFilters: ", style="dim")
-        tabs.append("  ".join(filters) if filters else "none", style="bold" if filters else "dim")
-        self.query_one("#tabs", Static).update(tabs)
+            col += 1
+
+        # 2. Render row 2 active filter pills (or dim "none")
+        filters = self._active_filter_tokens()
+        tabs.append("\nFilters: ", style="#64748b")
+        if filters:
+            for i, tok in enumerate(filters):
+                if i:
+                    tabs.append(" ")
+                tabs.append(f" {tok} ", style="bold #08101c on #fbbf24")
+            tabs.append("   [C] clear", style="#64748b")
+        else:
+            tabs.append("none", style="#475569")
+
+        tab_bar = self.query_one("#tabs", TabBar)
+        tab_bar.tab_spans = spans
+        tab_bar.update(tabs)
 
     def action_segment(self) -> None:
         with session(self.db_path) as con:
@@ -2056,7 +2063,7 @@ class JobCockpitApp(App[None]):
                 rows = con.execute(
                     "SELECT dedup_key, intel_status, intel_path FROM jobs_master WHERE is_saved AND intel_status IS NOT NULL"
                 ).fetchall()
-        except Exception:
+        except duckdb.Error:
             return  # DB briefly locked; the next progress signal catches up.
         for key, status, path in rows:
             if status in ("pending", "running"):

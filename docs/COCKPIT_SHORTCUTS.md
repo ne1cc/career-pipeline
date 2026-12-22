@@ -19,6 +19,7 @@ Run directly from any terminal session (configured in `~/.zshrc`):
 | `cjn <query>` | Open matching company's dossier directly in Neovim (e.g. `cjn stripe` or `cjn nintendo`) |
 | `cjf` or `artifacts` | Open the artifacts root (`~/Documents/jobspy-cockpit`) in macOS Finder |
 | `cjf <query>` | Open a specific company's artifacts folder in macOS Finder (e.g. `cjf nintendo`) |
+| `cjr [date]` | Open the folder with the most recent `Job_Report_*.xlsx` from an ingest run (`cjr -o` opens the file) |
 | `cockpit` | Launch Cockpit TUI (or run subcommands below) |
 | `jobspy-pipeline` | Run the complete end-to-end scraper pipeline with Excel build & email delivery |
 | `jobspy-parallel` | Run parallel scraper scripts directly with launch staggering and auto-retry |
@@ -40,6 +41,7 @@ Run these using the `cockpit` alias or `python -m cockpit.cli`:
 | `cockpit dossier --latest` | Open the most recently updated dossier |
 | `cockpit folder` / `cockpit artifacts` | Open `~/Documents/jobspy-cockpit` in macOS Finder |
 | `cockpit folder <query>` | Open specific company's folder in macOS Finder (e.g. `cockpit folder nintendo`) |
+| `cockpit reports [date]` | Open the folder with the most recent `Job_Report_*.xlsx` from an ingest run (`--open` / `-o` opens the workbook) |
 
 ### Pipeline & Ingestion
 | Command | Does |
@@ -79,12 +81,14 @@ Run these using the `cockpit` alias or `python -m cockpit.cli`:
 | `t` | Toggle the 72h filter (stacks on the current tab) |
 | `N` | Toggle the New Grad filter |
 | `E` | Toggle the Intern filter |
-| `f` / `F` | Next / previous tab: `New` → `Viewed` → `Saved` → `Hold` → `Applied` → `Interviews` → `Closed` → `Dismissed` → `All` |
-| `F` | Cycle view filter backwards |
-| `g` | Cycle scraper segment: `all` → `seattle` → `west_coast` → `remote` → … |
+| `f` / `F` / Click tab | Next / previous / direct stage tab: `New` → `Viewed` → `Saved` → `Hold` → `Applied` → `Interviews` → `Closed` → `Dismissed` → `All` |
+| `C` (Shift+c) | Clear all active filters (`72h`, `new-grad`, `intern`, `sheet`, `loc`, `q`, `jd`, `date`, `role`) |
+| `\` | Cycle pane layout: `Split 65/35` → `Wide JD 42/58` → `Table only 100/0` |
+| `F1` | Open categorized keyboard reference & score color legend modal |
+| `H` | Cycle scraper segment: `all` → `seattle` → `west_coast` → `remote` → … |
 | `/` | Filter by location text (`wa`, `seattle`, `remote`); blank clears |
 | `D` | Filter by ingest date (e.g. `2026_11_02` or `11/02`); blank clears |
-| `K` | Filter by JD text keywords (comma-separated, e.g. `polars, dbt`); blank clears |
+| `w` | Filter by JD text keywords (comma-separated, e.g. `polars, dbt`); blank clears |
 | `?` | Search jobs by keyword (company, title, description) |
 
 ### Dossiers, Artifacts & Application
@@ -119,10 +123,10 @@ Run these using the `cockpit` alias or `python -m cockpit.cli`:
 | `x` | Dismiss the job (bad fit / not exploring): row dims and `j`/`k` skip it. Persists; `x` again in the `DISMISSED` view (`f`) restores it |
 | `space` | Mark / unmark the row for batch actions (shown with `●`) and advance |
 | `Shift+↓` / `Shift+↑` | Extend the selection down / up |
-| `V` | Visual mode: `j`/`k` extend the selection; `V` again or `Esc` cancels |
+| `V` | Visual mode: `j`/`k` extend the selection; `V` again, `Esc`, or `Ctrl+G` cancels |
 | Shift-click / Ctrl-click | Select a range / toggle one row |
 | `W` | Export jobs to `.xlsx` |
-| `Esc` | Clear all marks |
+| `Esc` / `Ctrl+G` | Exit visual mode and clear all marks (`Ctrl+G` avoids tmux `Esc` delay) |
 | `o` / `O` | With marks: open every marked apply page in background tabs (no clipboard copy) |
 | `I` | With marks: re-queue AI intel for every marked job |
 | `x` | With marks: dismiss every marked job |

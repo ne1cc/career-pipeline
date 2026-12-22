@@ -404,8 +404,14 @@ def main():
         retry_scripts = [
             s
             for s in scripts
-            if task_states[s.name]["status"] == "failed"
-            or task_states[s.name]["row_count"] < min_rows
+            if (
+                task_states[s.name]["status"] == "failed"
+                or task_states[s.name]["row_count"] < min_rows
+            )
+            and not (
+                "timed out" in (task_states[s.name].get("error") or "").lower()
+                and task_states[s.name]["row_count"] >= min_rows
+            )
         ]
         if os.environ.get("JOBSPY_DISABLE_RETRY") != "1" and retry_scripts:
             cooldown = float(os.environ.get("JOBSPY_RETRY_COOLDOWN_SEC", "15"))

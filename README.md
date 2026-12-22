@@ -94,6 +94,8 @@ Inside the Titles view: `Enter` shows only that role's jobs, `x` cycles the tier
 | Key | What it does |
 |---|---|
 | `space` | Mark / unmark the row (shown with `●`) and move down |
+| `Ctrl`+click | Add / remove one row; the highlighted row stays selected |
+| `Shift`+click | Select from the last clicked row to this one. On Windows use `Alt`+click: the terminal keeps `Shift`+click for copying text |
 | `Esc` | Clear all marks |
 | `G` | **Generate dossiers** for every marked job (or the cursor job if none are marked). Runs 3 at a time on your own claude/agy account. More than 10 marked asks you to press `G` again to confirm |
 | `o` / `O` | With marks: open every marked apply page in background tabs |
@@ -251,6 +253,25 @@ cd career-pipeline
 | `./setup.sh --from-resumes <path>` | Imports your existing `.pdf`, `.docx`, or `.md` resume(s) during setup |
 | `./setup.sh --no-browser` | Skips downloading Playwright Chromium (fast CI / headless mode) |
 | `./setup.sh --no-shell` | Skips creating `~/bin` symlinks or modifying `~/.zshrc` / `~/.bashrc` |
+
+---
+
+### Cockpit only, without the scrapers (Windows)
+
+```powershell
+git clone https://github.com/ne1cc/career-pipeline.git
+cd career-pipeline
+./install-tui.ps1        # PowerShell 7; flags: -NoBrowser, -NoShortcut
+```
+
+This installs the TUI, ingest and dossier commands into `.venv`, adds `cockpit.cmd` to `~/.local/bin` (or beside an older `cockpit` already on your PATH), and puts a **Cockpit Inbox** shortcut on your desktop.
+
+1. Drag scraped `.xlsx`, `.xls` or `.csv` files onto **Cockpit Inbox** (`data/inbox/`).
+2. Run `cockpit ingest --inbox` (`--sheet all` reads every sheet, not only `Action Items`).
+3. Run `cockpit`.
+
+Files stay in the inbox after ingest. Ingesting them again adds no duplicate jobs.
+The scraper commands (`run`, `pipeline`, `retry`) and the macOS-only ones (`install-agent`, `keychain-setup`) do not work in this install.
 
 ---
 

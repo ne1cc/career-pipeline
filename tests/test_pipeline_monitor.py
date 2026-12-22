@@ -106,6 +106,38 @@ def test_render_pipeline_dashboard_no_crash(tmp_path):
         assert rendered is not None
 
 
+def test_render_pipeline_dashboard_keeps_long_logs_single_line():
+    from io import StringIO
+    from rich.console import Console
+
+    long_path = "Saved to\n/Users/example/very/long/path/jobs/results/2026_12/2026_12_20/.run-abc123/search_jobs_remote.csv"
+    state = {
+        "pid": 1234,
+        "is_active": True,
+        "phase": "SCRAPING",
+        "started_at": "2026-12-20T06:03:35",
+        "duration_sec": 3600.0,
+        "tasks": {
+            name: {
+                "status": "success",
+                "pid": 70000,
+                "duration_sec": 60.0,
+                "csv_size": 10240,
+                "row_count": 100,
+                "latest_log": long_path,
+            }
+            for name in pipeline_monitor.SCRAPER_NAMES
+        },
+    }
+    buf = StringIO()
+    console = Console(file=buf, width=140, height=30, force_terminal=False)
+    console.print(pipeline_monitor.render_pipeline_dashboard(state, is_live=True))
+    lines = buf.getvalue().splitlines()
+    # Header (3) + Phase (3) + Scraper panel (2 border + 1 header + 11 rows) + Footer (1) = 21 lines.
+    assert len(lines) <= 24
+    assert len([ln for ln in lines if "search_jobs_" in ln]) == len(pipeline_monitor.SCRAPER_NAMES)
+
+
 def test_cli_pipeline_status(tmp_path, monkeypatch):
     monkeypatch.setattr("cockpit.cli.REPO_ROOT", tmp_path)
     runner = CliRunner()
