@@ -124,6 +124,7 @@ search_terms = [
     "Pricing Analyst",
     "Risk Analyst",
     "Revenue Operations Analyst",
+    "Associate Analyst",
 
     # PM / Ops / Pivot
     "Associate Product Manager",
