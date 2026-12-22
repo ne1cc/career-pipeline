@@ -737,7 +737,7 @@ def render_pipeline_dashboard(state: dict[str, Any], is_live: bool = True, inges
     table.add_column("Rows", justify="right", style="bright_green", no_wrap=True)
     table.add_column("Output Size", justify="right", no_wrap=True)
     table.add_column("Health", justify="center", no_wrap=True)
-    table.add_column("Latest Log Activity", style="dim", ratio=1)
+    table.add_column("Latest Log Activity", style="dim", ratio=1, no_wrap=True, overflow="ellipsis")
 
     tasks = state.get("tasks", {})
     anomalies = state.get("anomalies", [])
@@ -747,7 +747,7 @@ def render_pipeline_dashboard(state: dict[str, Any], is_live: bool = True, inges
         pid_str = str(t.get("pid") or "—")
         task_duration = format_duration(t.get("duration_sec"))
         csv_size = format_bytes(t.get("csv_size"))
-        latest_log = t.get("latest_log") or "—"
+        latest_log = " ".join(str(t.get("latest_log") or "—").split()) or "—"
         row_count = t.get("row_count")
         rows_str = str(row_count) if row_count is not None else "—"
         retried = bool(t.get("retried", False))
@@ -795,7 +795,7 @@ def render_pipeline_dashboard(state: dict[str, Any], is_live: bool = True, inges
     else:
         footer = Text("Run 'cockpit pipeline run' to launch a new pipeline run.", style="dim")
 
-    layout_table = Table.grid(padding=1, expand=True)
+    layout_table = Table.grid(padding=(0, 0), expand=True)
     if anomalies:
         alert_text = Text()
         for idx, anom in enumerate(anomalies):
@@ -932,7 +932,12 @@ def monitor_loop(repo_root: Path, once: bool = False, refresh_interval: float = 
         return
 
     try:
-        with Live(console=console, refresh_per_second=int(1.0 / refresh_interval) or 1, screen=False) as live:
+        with Live(
+            console=console,
+            refresh_per_second=int(1.0 / refresh_interval) or 1,
+            screen=True,
+            vertical_overflow="ellipsis",
+        ) as live:
             while True:
                 state = get_pipeline_state(repo_root)
                 ingest_summary = get_ingest_summary(repo_root)
