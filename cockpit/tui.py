@@ -52,6 +52,7 @@ from cockpit.db import (
     set_resume_archetype,
     toggle_saved,
     transition_job_state,
+    wa_first,
     weekly_funnel_cohorts,
 )
 from cockpit.imap_sync import sync_gmail_statuses
@@ -562,6 +563,10 @@ class TabBar(Static):
                 return
 
 
+# Windows Terminal keeps Shift-click for its own text selection, so Alt-click (reported as meta) ranges there.
+ALT_CLICK_SELECTS_RANGE = sys.platform == "win32"
+
+
 class CockpitTable(DataTable):
     DEFAULT_CSS = """
     CockpitTable {
@@ -688,19 +693,20 @@ class CockpitTable(DataTable):
         super()._post_selected_message()
 
     async def _on_click(self, event: events.Click) -> None:
-        """Handle Cmd/Ctrl-click toggle, Shift-click range select, and plain click anchor reset."""
+        """Handle Cmd/Ctrl-click toggle, Shift-click (Alt-click on Windows) range, and plain click anchor reset."""
         meta = event.style.meta
         if "row" in meta and "column" in meta:
             row_index = meta["row"]
             column_index = meta["column"]
             if row_index >= 0 and self.show_cursor and self.cursor_type != "none":
-                if event.meta or event.ctrl or event.shift:
+                shift = event.shift or (event.meta and ALT_CLICK_SELECTS_RANGE)
+                if event.meta or event.ctrl or shift:
                     # Suppress DataTable._on_click's RowSelected (runs after us in MRO) when we move cursor_coordinate.
                     self._suppress_click_select = True
                     self.call_later(setattr, self, "_suppress_click_select", False)
                     if hasattr(self.app, "_handle_row_click_select"):
                         self.app._handle_row_click_select(
-                            row_index, shift=event.shift, toggle=bool(event.meta or event.ctrl)
+                            row_index, shift=shift, toggle=bool(event.ctrl or (event.meta and not shift))
                         )
                     self.cursor_coordinate = Coordinate(row_index, column_index)
                     self._scroll_cursor_into_view(animate=True)
@@ -954,6 +960,10 @@ class JobCockpitApp(App[None]):
         self._kick_intel()
         self.set_interval(DOSSIER_POLL_S, self._poll_dossiers)
 
+    def _shown_location(self, r: dict[str, Any]) -> str:
+        location = r.get("location") or ""
+        return wa_first(location) if (self.loc_query or "").strip().lower() == "wa" else location
+
     def _apply_sort(self) -> None:
         if not self.sort_col:
             return
@@ -984,6 +994,8 @@ class JobCockpitApp(App[None]):
                 return (self._title_roles.get(t, t).lower(), t, (r.get("company") or "").lower())
 
             self.rows.sort(key=role_key, reverse=self.sort_reverse)
+        elif col == "location":
+            self.rows.sort(key=lambda r: self._shown_location(r).lower(), reverse=self.sort_reverse)
         elif col == "score":
             self.rows.sort(
                 key=lambda r: (r.get("priority_score") if r.get("priority_score") is not None else 0.0),
@@ -1004,7 +1016,6 @@ class JobCockpitApp(App[None]):
             field_map = {
                 "company": "company",
                 "title": "title",
-                "location": "location",
                 "site": "site",
                 "archetype": "resume_archetype",
                 "status": "status",
@@ -1123,7 +1134,7 @@ class JobCockpitApp(App[None]):
             match_str = f"{match_val:.0f}" if match_val is not None else "—"
             title = f"{OPENED_MARK} {r['title']}" if opened else r["title"]
             cells = (
-                fit_str, score_str, r["company"], title, r["location"] or "",
+                fit_str, score_str, r["company"], title, self._shown_location(r),
                 r["site"] or "", r["resume_archetype"], shown(r["status"]), match_str,
             )
             if r["dedup_key"] in table.skipped_row_keys:
@@ -1247,6 +1258,9 @@ class JobCockpitApp(App[None]):
             self._selection_anchor = anchor
             self._select_range(anchor, row_index, clear=not toggle)
         elif toggle:
+            cursor = self.query_one(CockpitTable).cursor_row
+            if not self.marked and row_index != cursor:
+                self.marked = {self.rows[cursor]["dedup_key"]}  # as in a file manager, the current row stays selected
             key = self.rows[row_index]["dedup_key"]
             self.marked ^= {key}
             self._selection_anchor = row_index
@@ -2130,8 +2144,53 @@ class JobCockpitApp(App[None]):
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         return Path.home() / "Downloads" / f"cockpit_{slug}_{stamp}.xlsx"
 
+    def _export_report_generator(self) -> Callable[[str, str], str]:
+        if self.generate is not None:
+            return self.generate
+        # 1. Primary ([export_report] provider/model), then fallback; skip providers that can't start.
+        cfg = self.rules.get("export_report", {})
+        clients = []
+        for provider, model in (
+            (cfg.get("provider"), cfg.get("model")),
+            (cfg.get("fallback_provider"), cfg.get("fallback_model")),
+        ):
+            if provider is None and model is None and clients:
+                continue
+            try:
+                client = intel.create_llm_client(
+                    provider=provider,
+                    model_name=model,
+                    agy_task=exporters.EXPORT_REPORT_AGY_TASK,
+                )
+            except intel.IntelUnavailable:
+                continue
+            clients.append((f"{provider or 'default'} {model or ''}".strip(), client))
+
+        def fell_back(old: str, new: str, err: Exception) -> None:
+            self.call_from_thread(
+                self.notify,
+                f"Export report: {old} failed ({err}); using {new}",
+                severity="warning",
+                timeout=8,
+            )
+
+        return intel.fallback_chain(clients, fell_back)
+
+    def _export_report_worker(self, xlsx_path: Path) -> None:
+        try:
+            gen = self._export_report_generator()
+            report_path = exporters.generate_export_strategy_report(
+                xlsx_path,
+                gen,
+                career_ops_root=self.career_ops_root,
+            )
+        except Exception as exc:  # noqa: BLE001 - surface LLM/parse failures via toast
+            self.call_from_thread(self.notify, f"Strategy report failed: {exc}", severity="error", timeout=10)
+            return
+        self.call_from_thread(self.notify, f"Strategy report saved to {report_path.name}", timeout=8)
+
     def action_export_xlsx(self) -> None:
-        """Export marked jobs (or the entire current filtered list) to a formatted `.xlsx` workbook."""
+        """Export marked jobs (or the entire current filtered list) to `.xlsx` and generate a strategy `.md` report."""
         rows_to_export = self._targets() if self.marked else list(self.rows)
         if not rows_to_export:
             self.notify("No jobs in current view to export.", severity="warning")
@@ -2147,7 +2206,14 @@ class JobCockpitApp(App[None]):
             except Exception as exc:
                 self.notify(f"Export failed: {exc}", severity="error")
                 return
-            self.notify(f"Exported {len(rows_to_export)} {scope} jobs to {out.name}")
+            self.notify(f"Exported {len(rows_to_export)} {scope} jobs to {out.name}; generating strategy report…")
+            self.run_worker(
+                lambda: self._export_report_worker(out),
+                thread=True,
+                group="export_report",
+                exclusive=False,
+                exit_on_error=False,
+            )
 
         self.push_screen(
             NoteModal(f"Export {len(rows_to_export)} {scope} jobs to .xlsx", initial_value=default_path),
