@@ -33,6 +33,7 @@ SCRIPTS = [
     JOBSPY_DIR / "search_jobs_internships.py",
     JOBSPY_DIR / "search_jobs_landoffer.py",
     JOBSPY_DIR / "search_jobs_feeds.py",
+    JOBSPY_DIR / "search_jobs_sources.py",
 ]
 
 EXPECTED_OUTPUTS = {
@@ -48,6 +49,7 @@ EXPECTED_OUTPUTS = {
     "search_jobs_internships.py": "internship_jobs.csv",
     "search_jobs_landoffer.py": "landoffer_jobs.csv",
     "search_jobs_feeds.py": "open_feeds_jobs.csv",
+    "search_jobs_sources.py": "extra_sources_jobs.csv",
 }
 
 IMMEDIATE_SCRAPERS = {
@@ -56,6 +58,7 @@ IMMEDIATE_SCRAPERS = {
     "search_jobs_campus.py",
     "search_jobs_feeds.py",
     "search_jobs_landoffer.py",
+    "search_jobs_sources.py",
 }
 
 DERIVED_SCRAPERS = {

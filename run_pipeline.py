@@ -118,6 +118,7 @@ EXPECTED_OUTPUTS = {
     "internship_jobs.csv": "Internships",
     "landoffer_jobs.csv": "LandOffer Jobs",
     "open_feeds_jobs.csv": "Open Feeds Jobs",
+    "extra_sources_jobs.csv": "Extra ATS & Board Jobs",
 }
 
 EMAIL_PLACEHOLDERS = {
