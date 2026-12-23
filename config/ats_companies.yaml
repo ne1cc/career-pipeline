@@ -1,0 +1,37 @@
+# Configurable public ATS JSON API company slugs and niche job board sources.
+# Loaded by jobspy/search_jobs_sources.py (override with --config <path>).
+
+ats:
+  ashby:
+    - onebrief
+    - stedi
+  greenhouse: []
+  lever: []
+  smartrecruiters:
+    - JobsForHumanity
+
+boards:
+  analyticsengineeringjobs:
+    enabled: true
+    url: https://analyticsengineeringjobs.com/
+  realanalystjobs:
+    enabled: true
+    urls:
+      - https://realanalystjobs.com/jobs/data-analyst-jobs-in-usa
+      - https://realanalystjobs.com/jobs/business-analyst-jobs-in-usa
+      - https://realanalystjobs.com/jobs/remote-data-analyst-jobs
+  topstartups:
+    enabled: true
+    url: https://topstartups.io/jobs/?industries=Analytics
+  ventureloop:
+    enabled: true
+    url: https://ventureloop.com/jobs
+  shortlistjobs:
+    enabled: true
+    url: https://shortlistjobs.com/companies/industry/data-analytics
+  dataanalyst:
+    enabled: true
+    url: https://www.dataanalyst.com/
+  datajobs:
+    enabled: true
+    url: https://datajobs.com/Entry-Level-Data-Analytics-Jobs

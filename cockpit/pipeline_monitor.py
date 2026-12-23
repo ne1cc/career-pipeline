@@ -26,6 +26,7 @@ EXPECTED_OUTPUTS: dict[str, str] = {
     "search_jobs_internships.py": "internship_jobs.csv",
     "search_jobs_landoffer.py": "landoffer_jobs.csv",
     "search_jobs_feeds.py": "open_feeds_jobs.csv",
+    "search_jobs_sources.py": "extra_sources_jobs.csv",
 }
 
 SCRAPER_NAMES: list[str] = list(EXPECTED_OUTPUTS.keys())
